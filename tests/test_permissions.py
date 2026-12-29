@@ -422,3 +422,36 @@ def test_every_mode_has_a_description():
 
     for mode in Mode:
         assert MODE_HELP[mode]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -delete", "find . -name '*.py' -exec rm {} +", "find . -fprint out",
+        "env rm -r x", "sort -o a b", "sort -uo a b", "sort --output=a b", "tree -o f",
+        "uniq in out", "date -s 2020-01-01", "date 01010000", "hostname evil",
+        "rg --pre ./x foo", "man -P ./x ls", "git branch -D main", "git branch new",
+        "git config user.name x", "git config --unset user.name", "git remote add a b",
+        "git remote remove origin", "git diff --output=f", "echo $(touch x)",
+        "echo `touch x`", "cat <(touch x)", "ls && find . -delete",
+    ],
+)
+def test_harmless_programs_with_harmful_arguments_ask(command):
+    assert classify(command)[0] is not Risk.READ_ONLY
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -name '*.py' -type f", "env", "sort -u a", "sort -k 2 a", "uniq -c a",
+        "date +%Y", "date", "git branch", "git branch -a", "git branch --show-current",
+        "git config --get user.name", "git config --global --list", "git remote -v",
+        "git log --oneline -5", "git diff HEAD~1", "cat a | sort | uniq -c",
+    ],
+)
+def test_ordinary_reads_still_run_without_asking(command):
+    assert classify(command)[0] is Risk.READ_ONLY
+
+
+def test_find_delete_is_flagged_as_destructive():
+    assert classify("find . -delete")[0] is Risk.DANGEROUS

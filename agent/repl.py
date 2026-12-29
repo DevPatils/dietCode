@@ -62,7 +62,7 @@ COMMANDS = {
     "/logout": "forget a stored key",
     "/auth": "which providers are usable",
     "/provider": "switch provider, e.g. /provider gemini",
-    "/model": "switch model, e.g. /model llama-3.1-8b-instant",
+    "/model": "switch model, e.g. /model openai/gpt-oss-20b",
     "/sessions": "past sessions in this project",
     "/fork": "branch this conversation into a new session",
     "/mode": "how much it may do before asking (manual, accept-edits, plan, auto)",
@@ -172,6 +172,8 @@ class Session:
         self.stream = stream
         self.console = Console()
         self.renderer = renderer or Renderer(self.console, show_steps=show_steps)
+        # So a rejected key is explained in terms of the provider in use.
+        self.renderer.provider = self.provider
         # Resumed sessions start with the previous conversation already loaded;
         # a fresh one starts empty.
         self.history: list[dict[str, Any]] | None = history or None
@@ -292,6 +294,7 @@ class Session:
         self.client = make_client(
             api_key=api_key, base_url=spec.base_url, provider=self.provider
         )
+        self.renderer.provider = self.provider
         # The tool schemas are provider-specific: what Groq needs, Gemini
         # rejects. Switching provider mid-session has to re-narrow them, or the
         # next turn 400s on a schema built for the provider we just left.
@@ -305,7 +308,10 @@ class Session:
         return True
 
     def _cmd_login(self, args: list[str]) -> None:
-        login(self.console, args[0] if args else None, None)
+        if login(self.console, args[0] if args else None, None) != 0:
+            # Cancelled or refused: leave the provider and model as they were.
+            self.console.print()
+            return
         # Whichever provider was just saved becomes the one to use, so the very
         # next turn works without a restart.
         self.provider = default_provider()

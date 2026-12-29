@@ -25,7 +25,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Protocol
 
 DEFAULT_TIMEOUT = 30
@@ -118,6 +118,33 @@ class ShellResult:
 
 
 # Never worth walking: huge, generated, and never what is being looked for.
+def glob_matches(path: str, pattern: str) -> bool:
+    """Whether a relative path matches a glob, the way models expect it to.
+
+    `**/` means any number of folders, including none. PurePosixPath.match
+    needs at least one before Python 3.13, so `**/*.py` missed every file at
+    the top level. A pattern with no folder matches at any depth.
+    """
+    regex, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            regex, i = regex + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            regex, i = regex + ".*", i + 2
+        elif pattern[i] == "[" and (end := pattern.find("]", i + 2)) != -1:
+            body = pattern[i + 1 : end].replace("\\", "\\\\")
+            regex += "[" + ("^" + body[1:] if body[0] == "!" else body) + "]"
+            i = end + 1
+        else:
+            char = pattern[i]
+            regex += {"*": "[^/]*", "?": "[^/]"}.get(char, re.escape(char))
+            i += 1
+    try:
+        return re.fullmatch(f"(?:.*/)?{regex}", path) is not None
+    except re.error:  # a malformed [class]
+        return False
+
+
 SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "target", ".next",
@@ -260,7 +287,7 @@ class LocalExecutor:
 
         hits: list[str] = []
         for rel in self.list_files(root, limit=MAX_MATCHES * 20):
-            if glob and not PurePosixPath(rel).match(glob):
+            if glob and not glob_matches(rel, glob):
                 continue
             try:
                 text = (base / rel).read_text(encoding="utf-8", errors="strict")
@@ -547,17 +574,24 @@ class DockerExecutor:
         limit: int = MAX_MATCHES,
     ) -> list[str]:
         excludes = " ".join(f"--exclude-dir={shlex.quote(d)}" for d in sorted(SKIP_DIRS))
-        include = f"--include={shlex.quote(glob)}" if glob else ""
+        # grep's --include only sees the file name, so any folders in the glob
+        # are checked here afterwards.
+        name = (glob or "").rpartition("/")[2]
+        include = f"--include={shlex.quote(name)}" if name and name != "**" else ""
+        folders = bool(glob) and "/" in glob
         result = self.run_shell(
             f"cd {shlex.quote(root)} 2>/dev/null || exit 9; "
             # -I skips binaries, -E for the same regex flavour Python compiled.
             f"grep -rnI -E {shlex.quote(pattern)} . {excludes} {include} 2>/dev/null "
-            f"| sed 's|^\\./||' | head -n {limit}",
+            f"| sed 's|^\\./||' | head -n {limit * 20 if folders else limit}",
             timeout=90,
         )
         if result.exit_code == 9:
             raise SandboxError(f"no such directory: {root}")
-        return [line for line in result.stdout.splitlines() if line.strip()]
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        if folders:
+            lines = [x for x in lines if glob_matches(x.split(":", 1)[0], glob or "")]
+        return lines[:limit]
 
     def write_file(self, path: str, content: str) -> None:
         encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")

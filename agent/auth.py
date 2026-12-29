@@ -42,7 +42,10 @@ PROVIDERS: dict[str, Provider] = {
         name="groq",
         label="Groq",
         base_url="https://api.groq.com/openai/v1",
-        default_model="llama-3.3-70b-versatile",
+        # Groq has no `-latest` alias, so this is a pinned id that will be
+        # retired one day: llama-3.3-70b-versatile was, and every first run
+        # after that failed with a 404. Check it against /models on release.
+        default_model="openai/gpt-oss-120b",
         env_var="GROQ_API_KEY",
         signup_url="https://console.groq.com/keys",
         key_hint="gsk_",

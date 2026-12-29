@@ -43,3 +43,21 @@ jobs:
         run: |
           pip install terminal-bench
           python -m pytest tests/test_adapter.py -q
+
+  installed:
+    # The other job tests the checkout. This one tests what users download.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build, install clean, start
+        run: |
+          pip install build
+          python -m build --wheel
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/clean/bin/dietcode --version
+          /tmp/clean/bin/python -c "import agent.cli, agent.providers.groq_api, agent.providers.openai_api, agent.providers.gemini_api, agent.providers.anthropic_api"

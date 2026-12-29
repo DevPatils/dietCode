@@ -224,3 +224,18 @@ def test_close_does_not_remove_an_attached_container(docker_executor):
     attached = DockerExecutor(container=docker_executor.container)
     attached.close()
     assert docker_executor.run_shell("echo alive").exit_code == 0
+
+
+@requires_docker
+def test_docker_search_understands_folders_in_a_glob(docker_executor):
+    """grep's --include sees only file names, so `**/*.py` used to find nothing."""
+    docker_executor.run_shell(
+        "mkdir -p /tmp/g/src/deep && cd /tmp/g && echo needle | tee top.py src/a.py src/deep/b.py top.txt"
+    )
+
+    def found(glob):
+        return sorted(h.split(":")[0] for h in docker_executor.search("needle", "/tmp/g", glob))
+
+    assert found("**/*.py") == ["src/a.py", "src/deep/b.py", "top.py"]
+    assert found("src/*.py") == ["src/a.py"]
+    assert found("*.py") == ["src/a.py", "src/deep/b.py", "top.py"]

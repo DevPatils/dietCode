@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -27,7 +28,7 @@ from .tools import (
 )
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
 # A safety net, not a working limit: a multi-file change needs room to explore,
 # edit and re-test. What stops a runaway early is stuck detection, below. The
@@ -358,6 +359,26 @@ def _tool_call_to_dict(call: Any) -> dict[str, Any]:
         "function": {"name": name, "arguments": arguments},
         **_passthrough_fields(call),
     }
+
+
+def rejected_tool_call(text: str) -> dict[str, str]:
+    """The call a provider refused, in a form that is safe to send back.
+
+    The name is reduced to characters every provider accepts. If the text is
+    not a readable call, it gets a name no tool has: guessing at arguments
+    could run something the model did not ask for.
+    """
+    try:
+        call = json.loads(text)
+        name, arguments = call["name"], call.get("arguments") or {}
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if isinstance(name, str) and name and isinstance(arguments, dict):
+            safe = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:64]
+            return {"name": safe, "arguments": json.dumps(arguments)}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return {"name": "invalid_tool_call", "arguments": "{}"}
 
 
 def failed_generation_text(exc: Exception) -> str | None:
@@ -925,7 +946,7 @@ def _call_llm(
 
             rejected = failed_generation_text(exc)
             if rejected:
-                return Completion(content=rejected)
+                return Completion(content=rejected, rejected=True)
 
             # Not every OpenAI-compatible server knows stream_options. Losing
             # the token count is much better than losing the turn.
@@ -1092,7 +1113,7 @@ def agent_loop(
             return result("budget_exhausted", content, step)
 
         # When streaming, the text has already been delivered delta by delta.
-        if content and not stream:
+        if content and not stream and not completion.rejected:
             emit("assistant_text", step=step, text=content)
 
         # Open models sometimes write the tool call as prose instead of using
@@ -1108,6 +1129,15 @@ def agent_loop(
                 recovered = True
                 recovered_tool_calls += len(calls)
                 emit("recovered_tool_calls", step=step, count=len(calls))
+            elif completion.rejected:
+                # The provider refused a call to a tool that does not exist
+                # (gpt-oss reaches for ones it was trained on). Put it in the
+                # transcript as a call, so the dispatcher answers it with the
+                # list of real tools and the model can carry on.
+                calls = [
+                    {"id": "", "type": "function", "function": rejected_tool_call(content)}
+                ]
+                recovered = True
 
         # Synthesize ids for any call that arrived without one. Every tool_call
         # must be answered by a tool message with a matching id or the next

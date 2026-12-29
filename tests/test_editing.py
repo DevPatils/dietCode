@@ -207,3 +207,35 @@ def test_a_missing_directory_is_reported(executor, tree):
 def test_the_new_tools_are_advertised_to_the_model():
     for name in ("edit_file", "find_files", "search"):
         assert name in TOOL_NAMES
+
+
+@pytest.mark.parametrize(
+    "path,pattern,expected",
+    [
+        ("calc.py", "**/calc.py", True),
+        ("calc.py", "**/*.py", True),
+        ("a/b/calc.py", "**/*.py", True),
+        ("a/b/calc.py", "*.py", True),
+        ("src/x.ts", "src/*.ts", True),
+        ("src/a/x.ts", "src/*.ts", False),
+        ("src/x.ts", "src/**/*.ts", True),
+        ("src/a/b/x.ts", "src/**/*.ts", True),
+        ("src/a/x.ts", "src/**", True),
+        ("a1.py", "a[0-9].py", True),
+        ("ab.py", "a[!0-9].py", True),
+        ("a+b.py", "a+b.py", True),
+        ("calc.pyc", "*.py", False),
+        ("x", "[z-a]", False),
+    ],
+)
+def test_globs_match_the_way_models_expect(path, pattern, expected):
+    from agent.sandbox import glob_matches
+
+    assert glob_matches(path, pattern) is expected
+
+
+def test_search_accepts_a_recursive_glob(executor):
+    executor.write_file("top.py", "needle")
+    executor.write_file("top.txt", "needle")
+    out = execute_tool("search", {"pattern": "needle", "glob": "**/*.py"}, executor)
+    assert "top.py" in out and "top.txt" not in out

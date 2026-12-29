@@ -609,3 +609,39 @@ def test_failing_extra_handler_does_not_kill_the_loop(executor):
     )
     assert result.status == "complete"
     assert result.tool_errors == 1
+
+
+def test_a_rejected_call_to_an_unknown_tool_does_not_end_the_run(executor):
+    """Seen live: gpt-oss-120b called `repo_browser.open_file`, Groq refused it,
+    and the run stopped at step 4 without a word."""
+    refused = sdk_error(
+        {
+            "error": {
+                "code": "tool_use_failed",
+                "message": "attempted to call tool 'repo_browser.open_file'",
+                "failed_generation": (
+                    '{"name": "repo_browser.open_file", "arguments": {"path":"calc.py"}}'
+                ),
+            }
+        }
+    )
+    events = []
+    client = FakeClient([refused, turn(tool_call("task_complete", {"summary": "done"}))])
+    result = agent_loop(
+        "task", executor, client=client, on_event=lambda name, _p: events.append(name)
+    )
+    assert result.status == "complete"
+    assert "assistant_text" not in events, "a refused call is not a reply"
+    call, answer = client.calls[1][-2:]
+    assert call["tool_calls"][0]["function"]["name"] == "repo_browser_open_file"
+    assert answer["tool_call_id"] == call["tool_calls"][0]["id"]
+    assert "unknown tool" in answer["content"] and "read_file" in answer["content"]
+
+
+@pytest.mark.parametrize(
+    "text", ["", "not json", "[1]", '{"name": "task_complete", "arguments": "{bad"}', '{"name": 3}']
+)
+def test_an_unreadable_rejected_call_never_becomes_a_real_one(text):
+    from agent.loop import rejected_tool_call
+
+    assert rejected_tool_call(text)["name"] == "invalid_tool_call"

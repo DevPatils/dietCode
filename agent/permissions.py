@@ -17,6 +17,7 @@ command, the strictest segment decides.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Callable
@@ -52,18 +53,45 @@ class Request:
     risk: Risk
     outside_root: bool = False
     root: str = ""
+    folder: str = ""  # for a request outside the root: the folder it is about
 
     @property
-    def remember_key(self) -> str:
+    def remember_keys(self) -> frozenset[str]:
         """What "always allow" should cover.
 
-        Keyed by program (or by action for file writes) rather than by the
-        exact string: remembering a whole command line would mean approving
-        `ls -la` and being asked again for `ls -l`.
+        Keyed by program rather than by the exact string: remembering a whole
+        command line would mean approving `ls -la` and being asked again for
+        `ls -l`. A compound command needs every one of its programs approved,
+        or allowing `ls` would also allow `ls && rm -r src`.
+
+        File access inside the working directory is one key. Outside it, each
+        folder is its own, so approving edits to the project never approves
+        edits to the rest of the disk.
         """
         if self.action == "run":
-            return f"run:{primary_program(self.detail)}"
-        return f"{self.action}:*"
+            programs = command_programs(self.detail)
+            if programs is None:
+                return frozenset({f"exact:{self.detail}"})
+            return frozenset(f"run:{program}" for program in programs)
+        if self.outside_root:
+            return frozenset({f"{self.action}:{self.folder or self.detail}"})
+        return frozenset({f"{self.action}:*"})
+
+    @property
+    def remember_label(self) -> str:
+        """The same thing in words, for the prompt. Must never promise less
+        than `remember_keys` grants."""
+        if self.action == "run":
+            programs = command_programs(self.detail)
+            if programs is None:
+                return "this exact command"
+            return " and ".join(f"`{p}`" for p in programs) + " commands"
+        what = {"write": "file edits", "read": "reading files", "delete": "deleting files"}[
+            self.action
+        ]
+        if self.outside_root:
+            return f"{what} in {self.folder or self.detail}"
+        return f"all {what} in this project folder"
 
 
 Approver = Callable[[Request], Decision]
@@ -79,14 +107,21 @@ _READ_ONLY_PROGRAMS = {
     "true", "false", "test", "type", "id", "uname", "hostname", "ps", "man",
 }
 
+# `branch`, `remote` and `config` are not here: whether they read or write
+# depends on their arguments, so _git_reads_only looks at those.
 _READ_ONLY_GIT = {
-    "status", "diff", "log", "show", "branch", "remote", "ls-files",
-    "rev-parse", "describe", "blame", "config",
+    "status", "diff", "log", "show", "ls-files", "rev-parse", "describe", "blame",
+}
+
+_FIND_ACTIONS = {
+    "-delete", "-exec", "-execdir", "-ok", "-okdir",
+    "-fprint", "-fprint0", "-fprintf", "-fls",
 }
 
 # Patterns worth naming explicitly in the prompt, so an approval is informed.
 _DANGEROUS = [
     (re.compile(r"\brm\s+(-\w*[rf]\w*\s+)+"), "recursive or forced delete"),
+    (re.compile(r"\bfind\b[^|;&]*\s-delete\b"), "deletes every file it finds"),
     (re.compile(r"\b(sudo|su)\b"), "runs as another user"),
     (re.compile(r"\b(mkfs|fdisk|dd)\b"), "writes raw devices"),
     (re.compile(r"\b(shutdown|reboot|halt)\b"), "stops the machine"),
@@ -122,6 +157,117 @@ def primary_program(command: str) -> str:
     return segments[0].split()[0] if segments[0].split() else "?"
 
 
+# A program name we can put in front of the user and match on later. Anything
+# else (quotes, variables, a Windows path) is remembered as an exact command.
+_PLAIN_PROGRAM = re.compile(r"[A-Za-z0-9_][\w.+-]*")
+# Substitution, heredocs, escaped quotes, cmd.exe's ^ escape, drive paths: all
+# places where this parser and the real shell can disagree about what runs.
+_UNCLEAR = re.compile(r"""\$\(|`|<<|[<>]\(|\\["']|\^|\b[A-Za-z]:\\""")
+_SHELL_KEYWORDS = {
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
+    "case", "esac", "function", "select", "time",
+}
+
+
+def command_programs(command: str) -> tuple[str, ...] | None:
+    """Every program a command runs, in order, or None if that is unclear.
+
+    None for anything that can hide another command: substitution, subshells,
+    shell keywords, unbalanced quotes. Callers must then treat the command as
+    a whole rather than reason about its parts.
+    """
+    if _UNCLEAR.search(command):
+        return None
+    # cmd.exe, which runs the commands on Windows, does not treat ' as a quote:
+    # `echo ' & del x & echo '` is one program to a POSIX parser and runs three.
+    if os.name == "nt" and "'" in command:
+        return None
+    # Quote-aware, unlike _segments: `python -c "a; b"` runs one program.
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+
+    programs: list[str] = []
+    expecting = True
+    for token in tokens:
+        if token and set(token) <= set("();<>|&\n"):
+            if "(" in token or ")" in token:
+                return None
+            # `>`, `2>&1` and friends are redirections, not separators.
+            if not set(token) & set("<>"):
+                expecting = True
+            continue
+        if not expecting:
+            continue
+        name, equals, _ = token.partition("=")
+        if equals and name.isidentifier():
+            continue  # a leading VAR=value
+        program = Path(token).name
+        if not _PLAIN_PROGRAM.fullmatch(program) or program in _SHELL_KEYWORDS:
+            return None
+        if program not in programs:
+            programs.append(program)
+        expecting = False
+    return tuple(programs) or None
+
+
+def _git_reads_only(args: list[str]) -> bool:
+    if not args:
+        return False
+    command, rest = args[0], args[1:]
+    if command in _READ_ONLY_GIT:
+        # git accepts shortened options, so match the start of --output.
+        return not any(a.startswith(("--ou", "--ext")) for a in rest)
+    if command == "branch":
+        listing = {
+            "-a", "-r", "-v", "-vv", "--all", "--remotes", "--verbose",
+            "--list", "--show-current", "--merged", "--no-merged",
+        }
+        return all(a in listing for a in rest)
+    if command == "remote":
+        return rest in ([], ["-v"]) or rest[0] in ("show", "get-url")
+    if command == "config":
+        rest = [a for a in rest if a not in ("--global", "--local", "--system")]
+        return bool(rest) and rest[0] in ("--get", "--get-all", "--list", "-l")
+    return False
+
+
+def _arguments_read_only(program: str, args: list[str]) -> bool:
+    """Whether a normally harmless program is still harmless with these.
+
+    Being on the read-only list is not enough: `find -delete` removes files,
+    `env rm x` runs rm, and `sort -o` writes one.
+    """
+    if program == "find":
+        return not any(a in _FIND_ACTIONS for a in args)
+    if program == "env":
+        return not args
+    if program == "sort":
+        return not any(
+            a.startswith(("--o", "--co")) or re.match(r"-[^-]*o", a) for a in args
+        )
+    if program == "tree":
+        return not any(a.startswith("-o") for a in args)
+    if program == "uniq":
+        return sum(not a.startswith("-") for a in args) <= 1  # the second is output
+    if program == "date":
+        return all(a.startswith("+") or a in ("-u", "-R", "-I") for a in args)
+    if program == "hostname":
+        return all(a in ("-f", "-i", "-I", "-s") for a in args)
+    if program == "rg":
+        return not any(a.startswith(("--pre", "--hostname-bin")) for a in args)
+    if program == "file":
+        return not any(a.startswith(("-C", "--compile")) for a in args)
+    if program == "man":
+        return not any(a.startswith("-") for a in args)
+    return True
+
+
 def _segment_is_read_only(segment: str) -> bool:
     try:
         parts = shlex.split(segment)
@@ -134,8 +280,8 @@ def _segment_is_read_only(segment: str) -> bool:
         return False
     program = Path(parts[0]).name
     if program == "git":
-        return len(parts) > 1 and parts[1] in _READ_ONLY_GIT
-    return program in _READ_ONLY_PROGRAMS
+        return _git_reads_only(parts[1:])
+    return program in _READ_ONLY_PROGRAMS and _arguments_read_only(program, parts[1:])
 
 
 def classify(command: str) -> tuple[Risk, str]:
@@ -143,6 +289,10 @@ def classify(command: str) -> tuple[Risk, str]:
     for pattern, reason in _DANGEROUS:
         if pattern.search(command):
             return Risk.DANGEROUS, reason
+
+    # Substitution runs a command wherever it appears, even inside an `echo`.
+    if "$(" in command or "`" in command or "<(" in command:
+        return Risk.MODIFIES, "runs a command inside another"
 
     segments = _segments(command)
     if segments and all(_segment_is_read_only(s) for s in segments):
@@ -258,7 +408,7 @@ class PermissionGate:
             # -- nothing about this mode says "edit the rest of the disk".
             self.approved.append(request)
             return True
-        if request.remember_key in self._remembered:
+        if request.remember_keys <= self._remembered:
             return True
         if (
             request.risk is Risk.READ_ONLY
@@ -269,7 +419,7 @@ class PermissionGate:
 
         decision = self._approver(request)
         if decision is Decision.ALWAYS:
-            self._remembered.add(request.remember_key)
+            self._remembered |= request.remember_keys
         if decision is Decision.NO:
             self.denied_count += 1
             return False
@@ -308,6 +458,7 @@ class PermissionGate:
             risk=Risk.READ_ONLY,
             outside_root=outside,
             root=str(self.root),
+            folder=str(self._resolve(path).parent),
         )
         if not self._permitted(request):
             raise SandboxError(f"reading {path} was denied by the user")
@@ -320,6 +471,7 @@ class PermissionGate:
             request = Request(
                 action="read", detail=str(self._resolve(root)), risk=Risk.READ_ONLY,
                 outside_root=True, root=str(self.root),
+                folder=str(self._resolve(root)),
             )
             if not self._permitted(request):
                 raise SandboxError(f"listing {root} was denied by the user")
@@ -332,6 +484,7 @@ class PermissionGate:
             request = Request(
                 action="read", detail=str(self._resolve(root)), risk=Risk.READ_ONLY,
                 outside_root=True, root=str(self.root),
+                folder=str(self._resolve(root)),
             )
             if not self._permitted(request):
                 raise SandboxError(f"searching {root} was denied by the user")
@@ -345,6 +498,7 @@ class PermissionGate:
             risk=Risk.DANGEROUS if outside else Risk.MODIFIES,
             outside_root=outside,
             root=str(self.root),
+            folder=str(self._resolve(path).parent),
         )
         if not self._permitted(request):
             raise SandboxError(
@@ -363,6 +517,7 @@ class PermissionGate:
             risk=Risk.DANGEROUS,
             outside_root=outside,
             root=str(self.root),
+            folder=str(self._resolve(path).parent),
         )
         if not self._permitted(request):
             raise SandboxError(f"deleting {path} was denied by the user")

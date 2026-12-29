@@ -8,6 +8,8 @@ Convention is not a guard, so this makes it fail loudly instead.
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
 
@@ -15,10 +17,12 @@ import pytest
 def no_network(monkeypatch):
     """Any real HTTP request fails the test that made it.
 
-    Only httpx is blocked -- that is what the OpenAI SDK uses. The Docker tests
-    talk to the daemon over requests and a local socket, and must still work.
+    Only the HTTP libraries the SDKs use are blocked. The Docker tests talk to
+    the daemon over requests and a local socket, and must still work.
+
+    Both of them: newer openai, anthropic and google-genai releases moved from
+    httpx to httpx2, and with only the first blocked their requests went out.
     """
-    import httpx
 
     def blocked(self, request, *args, **kwargs):
         raise RuntimeError(
@@ -26,5 +30,10 @@ def no_network(monkeypatch):
             "that .env is not being loaded"
         )
 
-    monkeypatch.setattr(httpx.Client, "send", blocked)
-    monkeypatch.setattr(httpx.AsyncClient, "send", blocked)
+    for name in ("httpx", "httpx2"):
+        try:
+            library = importlib.import_module(name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(library.Client, "send", blocked)
+        monkeypatch.setattr(library.AsyncClient, "send", blocked)

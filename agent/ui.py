@@ -7,6 +7,7 @@ adapter can run the identical loop with no console attached at all.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import sys
@@ -18,11 +19,13 @@ from rich import box as rich_box
 from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from . import __version__
+from .auth import resolve_key
 from .tools import parse_arguments
 
 # Windows consoles still default to cp1252, which cannot encode any of the box
@@ -76,6 +79,10 @@ def use_utf8_stdout() -> None:
 MAX_RESULT_LINES = 14
 MAX_RESULT_WIDTH = 2000
 
+# How much of an edit to show. Longer than a tool result, because this is what
+# the user is about to approve.
+MAX_EDIT_LINES = 30
+
 # --- palette ----------------------------------------------------------------
 #
 # Red-forward. The catch with a red theme is that red is also the universal
@@ -97,6 +104,10 @@ WARN = "orange3"            # recovered / deferred / trimmed: odd, not fatal
 OK = "bold bright_red"      # success; the tick carries the meaning
 FAIL = "bold white on red3"  # reversed, so it survives a red background
 MUTED = "grey37"
+# An edit is the one place green appears: added and removed have to be told
+# apart at a glance. The +/- signs still carry it without colour.
+ADDED = "green3"
+REMOVED = "red1"
 
 
 def describe_tool_call(name: str, arguments: Any) -> tuple[str, str]:
@@ -122,6 +133,11 @@ def describe_tool_call(name: str, arguments: Any) -> tuple[str, str]:
         lines = content.count("\n") + 1 if content else 0
         return "write", f"{args.get('path', '?')}   ({lines} lines, {len(content)} bytes)"
 
+    if name == "edit_file":
+        every = str(args.get("replace_all", "")).strip().lower() in ("true", "1", "yes")
+        suffix = "   (every match)" if every else ""
+        return "edit", f"{args.get('path', '?')}{suffix}"
+
     if name == "read_file":
         path = str(args.get("path", "?"))
         start, end = args.get("start_line"), args.get("end_line")
@@ -136,6 +152,44 @@ def describe_tool_call(name: str, arguments: Any) -> tuple[str, str]:
         return "done", str(args.get("summary", ""))
 
     return name, json.dumps(args, default=str)[:200]
+
+
+def describe_change(name: str, arguments: Any) -> list[tuple[str, str]]:
+    """The lines an edit or a write changes, as (sign, text) pairs.
+
+    Shown under the call, which puts it directly above the permission prompt:
+    approving an edit means knowing what it does. Empty for any other tool.
+    """
+    args, err = parse_arguments(arguments)
+    if err or args is None:
+        return []
+    if name == "write_file":
+        old, new = "", args.get("content")
+    elif name == "edit_file":
+        old, new = args.get("old"), args.get("new")
+    else:
+        return []
+    if not isinstance(old, str) or not isinstance(new, str):
+        return []  # the tool will refuse it and say why
+
+    diff = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=2)
+    lines = [(line[0], line[1:]) for line in list(diff)[2:] if not line.startswith("@@")]
+    if len(lines) > MAX_EDIT_LINES:
+        hidden = len(lines) - MAX_EDIT_LINES
+        ell = glyph("ellipsis")
+        lines = [*lines[:MAX_EDIT_LINES], ("", f"{ell} {hidden} more lines not shown {ell}")]
+    return lines
+
+
+def printable(text: str) -> str:
+    """Text from a model or a file, with terminal control codes made visible.
+
+    A raw escape sequence can move the cursor and rewrite what is on screen,
+    including the command someone is being asked to approve.
+    """
+    return re.sub(
+        r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda m: f"\\x{ord(m.group()):02x}", text
+    )
 
 
 def _running_label(name: str, detail: str) -> str:
@@ -158,7 +212,20 @@ def _running_label(name: str, detail: str) -> str:
     }.get(name, f"running {name}")
 
 
-def humanize_error(message: str) -> tuple[str, str]:
+def _key_advice(provider: str | None) -> str:
+    """Where to go to fix a rejected key, which depends on where it came from."""
+    if provider is None:
+        return "save a new one with `dietcode login`"
+    _key, source = resolve_key(provider)
+    if source.startswith("$"):
+        return (
+            f"it came from {source}, set in your terminal or a .env file. "
+            f"Change it there; a saved login is ignored while it is set"
+        )
+    return f"save a new one with `dietcode login {provider}`, or /login {provider} in a session"
+
+
+def humanize_error(message: str, provider: str | None = None) -> tuple[str, str]:
     """Turn an API error into a headline and a next step.
 
     Raw provider errors arrive as a wall of JSON with the useful part buried in
@@ -205,11 +272,13 @@ def humanize_error(message: str) -> tuple[str, str]:
         )
 
     if "api key" in low or "authentication" in low or "401" in low:
-        return "API key rejected", "check GROQ_API_KEY in .env"
+        return "API key rejected", _key_advice(provider)
     if "connection" in low or "timed out" in low or "timeout" in low:
         return "could not reach the API", "network or provider issue; retried already"
-    if "model" in low and ("not found" in low or "does not exist" in low):
-        return "unknown model", "check --model"
+    if "model" in low and (
+        "not found" in low or "does not exist" in low or "decommissioned" in low
+    ):
+        return "this model is not available", "pick another with /model or --model"
 
     # Unrecognised: show it, but keep it to one readable line.
     flattened = " ".join(text.split())
@@ -234,8 +303,11 @@ def collapse(output: str, max_lines: int = MAX_RESULT_LINES) -> str:
 class Renderer:
     """Consumes loop events and draws them."""
 
-    def __init__(self, console: Console, show_steps: bool = False):
+    def __init__(
+        self, console: Console, show_steps: bool = False, provider: str | None = None
+    ):
         self.console = console
+        self.provider = provider  # for advice about a rejected key
         self.show_steps = show_steps
         self._status: Any = None
         self._streaming = False
@@ -350,11 +422,19 @@ class Renderer:
         if payload["name"] == "task_complete":
             return  # rendered by _on_complete instead
         marker = glyph("bullet")
+        # Text, not markup: code is full of square brackets, and `[/]` in a
+        # command would otherwise be a markup error that ends the run.
         self.console.print(
-            f"[{MARKER}]{marker}[/{MARKER}] [{TOOL}]{label}[/{TOOL}]  "
-            f"[{DETAIL}]{detail}[/{DETAIL}]"
+            Text.assemble(
+                (marker, MARKER), " ", (label, TOOL), "  ", (printable(detail), DETAIL)
+            )
         )
-        self._start_status(_running_label(payload["name"], detail))
+        styles = {"+": ADDED, "-": REMOVED}
+        for sign, line in describe_change(payload["name"], payload["arguments"]):
+            self.console.print(
+                Text(f"  {sign or ' '} {printable(line)}", style=styles.get(sign, MUTED))
+            )
+        self._start_status(escape(_running_label(payload["name"], detail)))
 
     def _on_tool_result(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -368,14 +448,14 @@ class Renderer:
         style = "red1" if failed else OUTPUT
         bar = glyph("bar")
         for line in body.splitlines():
-            self.console.print(f"[{MUTED}]{bar}[/{MUTED}] [{style}]{line}[/{style}]")
+            self.console.print(Text.assemble((bar, MUTED), " ", (printable(line), style)))
 
     def _on_verifying(self, payload: dict[str, Any]) -> None:
         self._stop_status()
         self.console.print(
-            f"[{MUTED}]checking it really is done: {payload['command']}[/{MUTED}]"
+            f"[{MUTED}]checking it really is done: {escape(payload['command'])}[/{MUTED}]"
         )
-        self._start_status(f"running {payload['command'].split()[0]}")
+        self._start_status(f"running {escape(payload['command'].split()[0])}")
 
     def _on_verified(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -384,7 +464,7 @@ class Renderer:
     def _on_verification_failed(self, payload: dict[str, Any]) -> None:
         self._stop_status()
         self.console.print(
-            f"[{WARN}]![/{WARN}] [{MUTED}]{payload['command']} still fails "
+            f"[{WARN}]![/{WARN}] [{MUTED}]{escape(payload['command'])} still fails "
             f"(exit {payload['exit_code']}); sent it back to fix it[/{MUTED}]"
         )
 
@@ -398,7 +478,7 @@ class Renderer:
     def _on_complete(self, payload: dict[str, Any]) -> None:
         self._stop_status()
         summary = payload.get("summary") or "done"
-        self.console.print(f"\n[{OK}]{glyph('tick')}[/{OK}] [{NOTE}]{summary}[/{NOTE}]")
+        self.console.print(f"\n[{OK}]{glyph('tick')}[/{OK}] [{NOTE}]{escape(summary)}[/{NOTE}]")
 
     def _on_stopped(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -450,10 +530,10 @@ class Renderer:
 
     def _on_error(self, payload: dict[str, Any]) -> None:
         self._stop_status()
-        headline, hint = humanize_error(payload["message"])
-        self.console.print(f"\n[{FAIL}] {glyph('cross')} {headline} [/{FAIL}]")
+        headline, hint = humanize_error(payload["message"], self.provider)
+        self.console.print(f"\n[{FAIL}] {glyph('cross')} {escape(headline)} [/{FAIL}]")
         if hint:
-            self.console.print(f"  [{MUTED}]{hint}[/{MUTED}]")
+            self.console.print(f"  [{MUTED}]{escape(hint)}[/{MUTED}]")
 
 
 # The wordmark, and a plain fallback for consoles that cannot draw blocks.
@@ -782,12 +862,14 @@ def make_approver(console: Console, renderer: Renderer | None = None):
         style = risk_style[request.risk]
         console.print()
         console.print(
-            f"[{style}] permission [/{style}] [{TOOL}]{verb}[/{TOOL}] "
-            f"[{DETAIL}]{request.detail}[/{DETAIL}]"
+            Text.assemble(
+                (" permission ", style), " ", (verb, TOOL), " ",
+                (printable(request.detail), DETAIL),
+            )
         )
         if request.outside_root:
             console.print(
-                f"  [{FAIL}] outside {request.root} [/{FAIL}]",
+                f"  [{FAIL}] outside {escape(request.root)} [/{FAIL}]",
             )
         if request.risk is Risk.DANGEROUS:
             console.print(f"  [{WARN}]this is a destructive operation[/{WARN}]")
@@ -797,17 +879,18 @@ def make_approver(console: Console, renderer: Renderer | None = None):
         # or outside the working directory: a reflex keypress should not be
         # able to delete a tree.
         safe_default = request.risk is not Risk.DANGEROUS and not request.outside_root
-        key = request.remember_key.split(":", 1)[1]
+        label = escape(printable(request.remember_label))
         enter = "enter" if safe_default else "y"
         console.print(
             f"  [{MUTED}][[/{MUTED}][{OK}]{enter}[/{OK}][{MUTED}]] yes  "
-            f"[[/{MUTED}][{TOOL}]a[/{TOOL}][{MUTED}]] always allow "
-            f"{key}  [[/{MUTED}][{WARN}]n[/{WARN}][{MUTED}]] no[/{MUTED}]"
+            f"[[/{MUTED}][{WARN}]n[/{WARN}][{MUTED}]] no[/{MUTED}]\n"
+            f"  [{MUTED}][[/{MUTED}][{TOOL}]a[/{TOOL}][{MUTED}]] yes, and stop asking "
+            f"about {label} until I exit[/{MUTED}]"
         )
 
         answer = _read_answer()
         if answer in ("a", "always"):
-            console.print(f"  [{OK}]always allowing {key}[/{OK}]\n")
+            console.print(f"  [{OK}]allowed; not asking again about {label}[/{OK}]\n")
             return Decision.ALWAYS
         if answer in ("y", "yes") or (answer == "" and safe_default):
             console.print(f"  [{OK}]allowed[/{OK}]\n")

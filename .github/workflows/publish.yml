@@ -43,6 +43,16 @@ jobs:
           python -m twine check dist/*
           ls -l dist/
 
+      - name: Check the wheel runs once installed
+        # From outside the checkout, so nothing can be imported from source.
+        # 0.7.0 shipped without agent.providers and could not start at all.
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/clean/bin/dietcode --version
+          /tmp/clean/bin/python -c "import agent.cli, agent.providers.groq_api, agent.providers.openai_api, agent.providers.gemini_api, agent.providers.anthropic_api"
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist

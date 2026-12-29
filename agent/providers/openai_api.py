@@ -65,9 +65,13 @@ class OpenAITransport:
             else:
                 rejected = shape.failed_generation_text(exc)
                 if rejected:
-                    return Completion(content=rejected)
+                    return Completion(content=rejected, rejected=True)
                 raise
         return shape.from_stream(raw, on_text) if stream else shape.from_response(raw)
+
+    def check_key(self) -> None:
+        """Raise if the key is refused. Free: listing models costs no tokens."""
+        self._client.models.list()
 
     def list_models(self) -> list[str]:
         return [str(m.id) for m in self._client.models.list().data]

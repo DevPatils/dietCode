@@ -12,10 +12,9 @@ from __future__ import annotations
 import copy
 import json
 import re
-from pathlib import PurePosixPath
 from typing import Any
 
-from .sandbox import DEFAULT_TIMEOUT, MAX_MATCHES, Executor, SandboxError
+from .sandbox import DEFAULT_TIMEOUT, MAX_MATCHES, Executor, SandboxError, glob_matches
 
 # Cap on a single tool result. Shell commands like `find /` can emit megabytes,
 # which would blow the context window and the free-tier token budget in one turn.
@@ -523,10 +522,9 @@ def _edit_file(
 
 
 def _find_files(executor: Executor, pattern: str, root: str) -> str:
-    """Glob matching applied in Python: shell globstar support varies, and
-    PurePosixPath.match handles '**' the same way everywhere."""
+    """Glob matching applied in Python: shell globstar support varies."""
     paths = executor.list_files(root)
-    matches = [p for p in paths if PurePosixPath(p).match(pattern)]
+    matches = [p for p in paths if glob_matches(p, pattern)]
     if not matches:
         return f"No files matching {pattern!r} under {root}"
 

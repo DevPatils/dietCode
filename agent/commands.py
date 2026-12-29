@@ -25,12 +25,40 @@ from .auth import (
     set_default_provider,
     store_key,
 )
-from .prompts import Choice, ask_secret, choose
+from .prompts import Choice, ask_secret, choose, interactive
+from .providers import make_transport
 from .ui import BRAND, DETAIL, FAIL, MUTED, NOTE, OK, TOOL, WARN, glyph
 
+# Long enough for a slow connection, short enough not to look like a hang.
+KEY_CHECK_TIMEOUT = 15.0
+MAX_KEY_ATTEMPTS = 3
 
-def login(console: Console, provider: str | None, api_key: str | None) -> int:
-    """Save an API key for a provider."""
+
+def check_key(provider: str, api_key: str) -> bool | None:
+    """True if the provider accepts the key, False if it refuses it.
+
+    None when there was no clear answer: offline, a server error, or a key
+    that works but may not list models. Only a clear refusal counts as one,
+    because turning away a good key is worse than saving a doubtful one.
+    """
+    try:
+        make_transport(provider, api_key, timeout=KEY_CHECK_TIMEOUT).check_key()
+        return True
+    except Exception as exc:  # noqa: BLE001 - every SDK raises its own types
+        text = str(exc).lower()
+        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if "insufficient permissions" in text or "missing scopes" in text:
+            return None  # a restricted OpenAI key: real, just not allowed to list
+        # Gemini reports a bad key as a 400, not a 401.
+        if status == 401 or (status == 400 and "api key not valid" in text):
+            return False
+        return None
+
+
+def login(
+    console: Console, provider: str | None, api_key: str | None, check: bool = True
+) -> int:
+    """Save an API key for a provider, once the provider has accepted it."""
     if provider is None:
         provider = choose(
             console,
@@ -57,6 +85,9 @@ def login(console: Console, provider: str | None, api_key: str | None) -> int:
         console.print(f"[{FAIL}] {exc} [/{FAIL}]")
         return 2
 
+    # Only a typed key can be typed again; a flag or a pipe gets one try.
+    attempts = MAX_KEY_ATTEMPTS if check and not api_key and interactive() else 1
+
     if not api_key:
         console.print(
             f"[{MUTED}]Get a key at {spec.signup_url} "
@@ -64,18 +95,44 @@ def login(console: Console, provider: str | None, api_key: str | None) -> int:
         )
         api_key = ask_secret(f"{spec.label} API key")
 
-    api_key = clean_key(api_key or "")
-    if not api_key:
-        console.print(f"[{WARN}]no key entered, nothing saved[/{WARN}]")
-        return 1
+    accepted: bool | None = None
+    while True:
+        api_key = clean_key(api_key or "")
+        if not api_key:
+            console.print(f"[{WARN}]no key entered, nothing saved[/{WARN}]")
+            return 1
 
-    # A wrong-provider paste is a common slip and produces a confusing 401
-    # later; say so now, but do not refuse -- key formats change.
-    if spec.key_hint and not api_key.startswith(spec.key_hint):
+        # A wrong-provider paste is a common slip; say so, but do not refuse
+        # on the prefix alone -- key formats change.
+        if spec.key_hint and not api_key.startswith(spec.key_hint):
+            console.print(
+                f"[{WARN}]note: {spec.label} keys usually start with "
+                f"{spec.key_hint!r}[/{WARN}]"
+            )
+
+        if not check:
+            break
         console.print(
-            f"[{WARN}]note: {spec.label} keys usually start with "
-            f"{spec.key_hint!r}[/{WARN}]"
+            f"[{MUTED}]checking the key with {spec.label}{glyph('ellipsis')}[/{MUTED}]"
         )
+        accepted = check_key(spec.name, api_key)
+        if accepted is not False:
+            break
+
+        attempts -= 1
+        console.print(
+            f"[{FAIL}] {glyph('cross')} {spec.label} rejected this key [/{FAIL}] "
+            f"[{MUTED}]nothing saved[/{MUTED}]"
+        )
+        if attempts <= 0:
+            console.print(f"[{MUTED}]make a new one at {spec.signup_url}[/{MUTED}]")
+            if spec.name == "openai":
+                console.print(
+                    f"[{MUTED}]is it for another service, used with --base-url? "
+                    f"save it with: dietcode login openai --no-check[/{MUTED}]"
+                )
+            return 1
+        api_key = ask_secret(f"{spec.label} API key, try again")
 
     try:
         where = store_key(spec.name, api_key)
@@ -88,6 +145,19 @@ def login(console: Console, provider: str | None, api_key: str | None) -> int:
         f"[{OK}]{glyph('tick')}[/{OK}] saved {spec.label} key "
         f"[{MUTED}]({mask(api_key)}) to {where}[/{MUTED}]"
     )
+    if check and accepted is None:
+        console.print(
+            f"[{WARN}]could not check it with {spec.label}, so it may not work"
+            f"[/{WARN}]"
+        )
+    # An env var wins over the login just saved, so say so now rather than let
+    # the next run use a different key from the one that was typed.
+    in_use, source = resolve_key(spec.name)
+    if source.startswith("$") and in_use != api_key:
+        console.print(
+            f"[{WARN}]{source} is also set and will be used instead of this key"
+            f"[/{WARN}]"
+        )
     console.print(f"[{MUTED}]default model: {spec.default_model}[/{MUTED}]")
     return 0
 

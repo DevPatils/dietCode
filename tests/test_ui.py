@@ -204,7 +204,7 @@ def test_per_minute_limit_reports_the_retry_delay():
     [
         ("Error code: 401 - invalid api key", "API key rejected"),
         ("Connection error while reaching host", "could not reach the API"),
-        ("model `nope` does not exist", "unknown model"),
+        ("model `nope` does not exist", "this model is not available"),
     ],
 )
 def test_common_failures_get_a_headline(raw, expected):
@@ -553,7 +553,7 @@ def test_always_names_what_it_is_remembering(approver_factory, console):
     from agent.permissions import Decision, Risk
 
     assert approver_factory("a")(request_for(Risk.MODIFIES)) is Decision.ALWAYS
-    assert "always allowing rm" in output(console)
+    assert "not asking again about `rm` commands" in output(console)
 
 
 def test_enter_approves_ordinary_work(approver_factory):

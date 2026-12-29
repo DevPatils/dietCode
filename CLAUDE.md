@@ -256,12 +256,26 @@ These encode failures already hit; changing them will silently break runs.
 - **Enter approves only what is safe to approve by reflex.** The permission prompt
   defaults to yes, because approving reads is most of what it does, but not for
   `Risk.DANGEROUS` or anything `outside_root`.
+- **A program being read-only does not make the command read-only.** `find . -delete`,
+  `env rm x`, `sort -o f` and `git branch -D` all ran without asking because only the
+  program name was checked. `_arguments_read_only` looks at the rest; when unsure, ask.
+- **"Always allow" must never grant more than its label says.** `remember_keys` is what
+  is granted and `remember_label` is what the user reads. Every program in a compound
+  command needs approval (`ls` must not cover `ls && rm`), and when `command_programs`
+  cannot be sure what runs it returns `None` and only that exact command is remembered.
+- **Print model and file text as `Text`, never inside markup.** `[/]` in a command is a
+  rich markup error that ends the run, and a raw escape code can redraw the approval
+  prompt; `printable()` makes those visible.
+- **Every package under `agent/` must be listed in `pyproject.toml`.** `agent.providers`
+  was missing and 0.7.0 crashed on import for everyone who installed it, while the suite
+  passed, because tests import from the checkout. CI now installs the built wheel.
 - **A picker with no terminal cancels; it never guesses.** `prompts.choose` returns
   `None` when stdin is not a tty. Returning the first option would silently change a
   provider or model in a scripted run.
 - **The suite makes no network calls, and `tests/conftest.py` enforces it.** A test that
   called `main()` loaded the developer's `.env`, found a real key and spent tokens on a
-  live request. httpx is blocked; the Docker tests use requests and still work.
+  live request. httpx and httpx2 are blocked (the SDKs are split between them); the
+  Docker tests use requests and still work.
 - **`load_dotenv` must be given `find_dotenv(usecwd=True)`.** The default searches
   upward from the calling *file*, which inside a pipx install is site-packages, so an
   installed `dietcode` never saw the `.env` in the directory the user was standing in.
@@ -269,7 +283,7 @@ These encode failures already hit; changing them will silently break runs.
 ## Constraints from the plan
 
 - **No agent framework**: a hand-rolled loop over each provider's own SDK. The
-  primary is Groq, model `llama-3.3-70b-versatile`.
+  primary is Groq, model `openai/gpt-oss-120b`.
 - **`max_iterations` is 40 for the CLI and 12 for the benchmark**
   (`BENCHMARK_MAX_ITERATIONS`). The CLI's is a safety net, with stuck detection to end a
   runaway early. The benchmark's stays low so scores stay comparable. Groq's free tier

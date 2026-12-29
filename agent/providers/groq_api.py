@@ -60,7 +60,7 @@ class GroqTransport:
             # call can be recovered rather than the task lost.
             rejected = shape.failed_generation_text(exc)
             if rejected:
-                return Completion(content=rejected)
+                return Completion(content=rejected, rejected=True)
             if self._include_usage and "stream_options" in str(exc).lower():
                 self._include_usage = False
                 kwargs = shape.build_kwargs(
@@ -70,6 +70,10 @@ class GroqTransport:
             else:
                 raise
         return shape.from_stream(raw, on_text) if stream else shape.from_response(raw)
+
+    def check_key(self) -> None:
+        """Raise if the key is refused. Free: listing models costs no tokens."""
+        self._client.models.list()
 
     def list_models(self) -> list[str]:
         return [str(m.id) for m in self._client.models.list().data]

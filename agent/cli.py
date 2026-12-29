@@ -231,6 +231,12 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_login = subs.add_parser("login", help="save an API key for a provider")
     p_login.add_argument("provider", nargs="?", choices=sorted(PROVIDERS))
     p_login.add_argument("--key", help="the API key (otherwise prompted, hidden)")
+    p_login.add_argument(
+        "--no-check",
+        dest="check",
+        action="store_false",
+        help="save it without asking the provider, for a key used with --base-url",
+    )
 
     p_logout = subs.add_parser("logout", help="forget stored keys")
     p_logout.add_argument("provider", nargs="?", choices=sorted(PROVIDERS))
@@ -536,7 +542,7 @@ def install_signal_handlers(executor: Any) -> None:
 def run_subcommand(argv: list[str], console: Console) -> int:
     args = build_subcommand_parser().parse_args(argv)
     if args.command == "login":
-        return login(console, args.provider, args.key)
+        return login(console, args.provider, args.key, check=args.check)
     if args.command == "logout":
         return logout(console, args.provider)
     if args.command == "doctor":
@@ -623,7 +629,9 @@ def main(argv: list[str] | None = None) -> int:
         enabled=args.snapshots,
     )
 
-    renderer = Renderer(console, show_steps=args.steps)
+    renderer = Renderer(
+        console, show_steps=args.steps, provider=args.provider or default_provider()
+    )
     try:
         executor, mounts = make_executor(args, console, renderer, snapshots)
     except SandboxError as exc:

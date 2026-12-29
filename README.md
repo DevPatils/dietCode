@@ -32,6 +32,9 @@ dietcode login          # pick a provider, paste a key (input is hidden)
 dietcode auth           # check what is configured
 ```
 
+The key is checked with the provider before it is saved, which costs no tokens. For
+a key that belongs to another service used with `--base-url`, add `--no-check`.
+
 The key goes into your **OS keychain** (Windows Credential Manager, macOS
 Keychain, Secret Service on Linux), falling back to a `0600` file at
 `~/.dietcode/credentials.json`. It is never written into the project.
@@ -84,10 +87,15 @@ A `.env` with `GROQ_API_KEY=...` also works when running from a checkout.
 
 **The default asks.** Read-only commands (`ls`, `cat`, `git status`) run without
 prompting; anything that writes, deletes, or reaches outside the directory stops
-first with `[enter] yes  [a] always allow  [n] no`. Enter approves, because
+first with `[enter] yes  [n] no  [a] yes, and stop asking about ...`. Enter approves, because
 approving reads is most of what the prompt does. It does not approve destructive
 commands or anything outside the working directory, where a reflex keypress
-should not be enough.
+should not be enough. An edit is shown as removed and added lines just above the
+question, so you can see what you are approving.
+
+The `[a]` line says exactly what it covers: `` `python` commands ``, or all file
+edits in this project folder. It lasts until you exit, and never extends to files
+outside the folder unless you say so for that folder.
 
 **How much it does before asking is a mode**, set with `--mode` or `/mode`:
 

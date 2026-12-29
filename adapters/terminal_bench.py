@@ -10,7 +10,7 @@ Verified against terminal-bench 0.2.18, whose BaseAgent contract is:
 
 Run it with:
     tb run --dataset terminal-bench-core --agent-import-path \
-        adapters.terminal_bench:CliAgent --model llama-3.3-70b-versatile
+        adapters.terminal_bench:CliAgent --model openai/gpt-oss-120b
 
 Note: terminal-bench requires Python >= 3.12, while the agent itself runs on
 3.11+. If `python --version` is 3.11 here, install the harness on a newer

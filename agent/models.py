@@ -21,6 +21,7 @@ _NOT_CHAT = (
     "embed",       # embeddings: no chat completions endpoint at all
     "whisper",     # speech to text
     "tts",         # text to speech
+    "orpheus",     # text to speech, on groq
     "audio",
     "guard",       # llama-guard / prompt-guard: classifiers, no tool calling
     "moderation",
@@ -45,11 +46,9 @@ _NOT_CHAT = (
 # picker.
 FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
     "groq": (
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "qwen/qwen3-32b",
+        "qwen/qwen3.8-27b",
     ),
     "gemini": (
         "gemini-flash-lite-latest",

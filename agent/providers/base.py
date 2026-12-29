@@ -28,6 +28,9 @@ class Completion:
     content: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: Any = None
+    # The provider refused the model's tool call and `content` is what it wrote.
+    # Not a reply: the user must not be shown it, nor the run ended by it.
+    rejected: bool = False
 
 
 @dataclass
@@ -59,6 +62,10 @@ class Transport(Protocol):
         on_text: Callable[[str], None] | None = None,
     ) -> Completion:
         """One model turn from OpenAI-shaped messages."""
+        ...
+
+    def check_key(self) -> None:
+        """Raise if the provider refuses the key. Must not spend tokens."""
         ...
 
     def list_models(self) -> list[str]:

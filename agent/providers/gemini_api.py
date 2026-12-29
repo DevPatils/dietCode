@@ -215,6 +215,10 @@ class GeminiTransport:
 
     # -- capabilities --------------------------------------------------------
 
+    def check_key(self) -> None:
+        """Raise if the key is refused. Not `list_models`, which hides errors."""
+        self._client.models.list(config={"page_size": 1})
+
     def list_models(self) -> list[str]:
         try:
             names = []

@@ -145,6 +145,7 @@ class _Client:
 
 def test_chat_models_pass_and_the_rest_do_not():
     assert is_chat_model("llama-3.3-70b-versatile")
+    assert not is_chat_model("canopylabs/orpheus-v1-english")
     assert is_chat_model("gpt-4.1-mini")
     assert not is_chat_model("text-embedding-3-small")
     assert not is_chat_model("whisper-large-v3")
