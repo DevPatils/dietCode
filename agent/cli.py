@@ -67,7 +67,7 @@ from .sessions import (
 from .snapshots import SnapshotStore, Snapshotting
 from .subagent import SPAWN_TOOL, make_spawn_handler
 from .tools import tools_for
-from .ui import FAIL, Renderer, make_approver, turn_footer, use_utf8_stdout
+from .ui import FAIL, Renderer, make_approver, turn_footer, use_utf8_stdout, welcome
 
 SUBCOMMANDS = {"login", "logout", "auth", "doctor"}
 
@@ -611,7 +611,9 @@ def main(argv: list[str] | None = None) -> int:
         if not sys.stdin.isatty():
             console.print(f"[red]{exc}[/red]")
             return 2
-        console.print(f"[orange3]{exc}[/orange3]\n")
+        welcome(console)
+        # Only what is wrong: the question below is the way to fix it.
+        console.print(f"\n[orange3]{str(exc).splitlines()[0]}[/orange3]")
         if not confirm(console, "Set one up now?"):
             return 2
         if login(console, args.provider, None) != 0:

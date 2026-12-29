@@ -326,7 +326,10 @@ def test_declining_the_offer_exits_without_running(first_run, monkeypatch):
     monkeypatch.setattr(
         first_run, "login", lambda *_a: pytest.fail("must not log in after a no")
     )
+    shown = []
+    monkeypatch.setattr(first_run, "welcome", lambda _c: shown.append(1))
     assert first_run.main(["hello"]) == 2
+    assert shown == [1], "the first screen a new user sees is the welcome"
 
 
 def test_a_failed_login_does_not_start_a_run(first_run, monkeypatch):

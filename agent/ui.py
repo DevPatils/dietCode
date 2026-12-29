@@ -681,26 +681,10 @@ def banner(
     mounts: list[tuple[str, str]],
     local: bool,
 ) -> None:
-    left = _identity_block(model, sandbox, mounts, local)
-    right = _guide_block(mounts, local)
-
-    # Two columns only when the guide column stays readable; stacked otherwise.
-    # A squeezed two-column layout is worse than an honest single one.
-    if _guide_width(console.width) >= 34:
-        body: Any = _side_by_side(left, right, console.width)
-    else:
-        body = Group(*left, Text(""), *right)
-
-    console.print()
-    console.print(
-        Panel(
-            body,
-            title=f"[{BRAND}]dietcode[/{BRAND}] [{MUTED}]v{__version__}[/{MUTED}]",
-            title_align="left",
-            border_style=BORDER,
-            padding=(1, 2),
-            box=rich_box.ASCII if ascii_only() else rich_box.ROUNDED,
-        )
+    _print_panel(
+        console,
+        _identity_block(model, sandbox, mounts, local),
+        _guide_block(mounts, local),
     )
 
     # The one-line notice under the panel, where Claude Code puts its news.
@@ -730,6 +714,46 @@ def banner(
             no_wrap=True,
             overflow="ellipsis",
         )
+
+
+def welcome(console: Console) -> None:
+    """The first screen for someone with no key yet: what this is, what is next."""
+    steps = [
+        ("Paste an API key", "from any AI provider"),
+        ("Pick a model", "both are remembered"),
+        ("Describe a task", "it asks before changing files"),
+    ]
+    left = [
+        *logo_lines(),
+        Text(""),
+        Text("a coding agent for your terminal", style=NOTE),
+    ]
+    right = [Text("Welcome! Three steps to start", style=BRAND)]
+    for number, (step, detail) in enumerate(steps, 1):
+        right.append(Text(f"{number}. {step}", style=TOOL))
+        right.append(Text(f"   {detail}", style=MUTED))
+    _print_panel(console, left, right)
+
+
+def _print_panel(console: Console, left: list[Text], right: list[Text]) -> None:
+    # Two columns only when the guide column stays readable; stacked otherwise.
+    # A squeezed two-column layout is worse than an honest single one.
+    if _guide_width(console.width) >= 34:
+        body: Any = _side_by_side(left, right, console.width)
+    else:
+        body = Group(*left, Text(""), *right)
+
+    console.print()
+    console.print(
+        Panel(
+            body,
+            title=f"[{BRAND}]dietcode[/{BRAND}] [{MUTED}]v{__version__}[/{MUTED}]",
+            title_align="left",
+            border_style=BORDER,
+            padding=(1, 2),
+            box=rich_box.ASCII if ascii_only() else rich_box.ROUNDED,
+        )
+    )
 
 
 def _shorten(text: str, width: int) -> str:

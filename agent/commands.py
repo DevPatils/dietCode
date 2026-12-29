@@ -240,7 +240,8 @@ def login(
             f"[{MUTED}]nothing saved[/{MUTED}]"
         )
         if attempts <= 0:
-            console.print(f"[{MUTED}]make a new one at {spec.signup_url}[/{MUTED}]")
+            where = spec.signup_url or f"the {spec.label} website"
+            console.print(f"[{MUTED}]make a new one at {where}[/{MUTED}]")
             if spec.name == "openai":
                 console.print(
                     f"[{MUTED}]is it for another service, used with --base-url? "

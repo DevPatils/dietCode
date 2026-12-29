@@ -186,6 +186,27 @@ def test_a_key_is_never_sent_to_openai_for_want_of_an_address():
         make_transport("other", "sk-x")
 
 
+@pytest.mark.parametrize("width", [30, 60, 80, 100, 160])
+@pytest.mark.parametrize("plain", [True, False])
+def test_the_welcome_screen_fits_any_window(monkeypatch, width, plain):
+    from agent import ui
+
+    monkeypatch.setattr(ui, "_glyphs", ui._ASCII if plain else ui._UNICODE)
+    console = Console(file=io.StringIO(), width=width, no_color=True)
+    ui.welcome(console)
+    text = console.file.getvalue()
+    assert "Paste an API key" in text
+    assert max(len(line) for line in text.splitlines()) <= width
+    if plain:
+        text.encode("cp1252")  # or an old Windows console dies printing it
+
+
+def test_a_refused_key_from_an_unlisted_service_says_where_to_go(console, monkeypatch):
+    monkeypatch.setattr(commands, "check_key", lambda *_a: False)
+    assert login(console, None, "sk-or-v1-bad") == 1
+    assert "the OpenRouter website" in console.file.getvalue()
+
+
 def test_the_first_message_does_not_assume_a_provider():
     auth.set_default_provider("gemini")  # logged out since
     with pytest.raises(auth.AuthError) as excinfo:
