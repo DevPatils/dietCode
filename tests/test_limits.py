@@ -99,7 +99,7 @@ def test_the_model_is_told_that_history_was_dropped():
 
 def test_trimming_keeps_the_transcript_usable_end_to_end(executor):
     """Trim mid-run, then keep going: the trimmed transcript must be valid."""
-    responses = [turn(tool_call("run_shell", {"command": "echo x"})) for _ in range(6)]
+    responses = [turn(tool_call("run_shell", {"command": f"echo {i}"})) for i in range(6)]
     responses.append(turn(tool_call("task_complete", {"summary": "done"})))
     client = FakeClient(responses)
 
@@ -117,7 +117,7 @@ def test_trimming_keeps_the_transcript_usable_end_to_end(executor):
 
 def test_full_transcript_is_kept_even_when_trimmed(executor):
     """Trimming applies to what we send, not to what we record."""
-    responses = [turn(tool_call("run_shell", {"command": "echo x"})) for _ in range(5)]
+    responses = [turn(tool_call("run_shell", {"command": f"echo {i}"})) for i in range(5)]
     responses.append(turn(tool_call("task_complete", {"summary": "done"})))
     client = FakeClient(responses)
     result = agent_loop("task", executor, client=client, context_budget=200)

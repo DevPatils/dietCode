@@ -26,11 +26,24 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read the contents of a file. Returns the full text.",
+            "description": (
+                "Read a file. A long file comes back in part, with a note saying "
+                "which lines were shown; pass start_line and end_line to read the "
+                "part you need."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Path to the file."},
+                    # Strings accepted for the same reason as run_shell's timeout.
+                    "start_line": {
+                        "type": ["integer", "string"],
+                        "description": "First line to read, counting from 1.",
+                    },
+                    "end_line": {
+                        "type": ["integer", "string"],
+                        "description": "Last line to read, inclusive.",
+                    },
                 },
                 "required": ["path"],
             },
@@ -128,7 +141,7 @@ TOOLS: list[dict[str, Any]] = [
             "name": "run_shell",
             "description": (
                 "Run a shell command and return its stdout, stderr and exit code. "
-                "Runs in a sandboxed container. Non-interactive only."
+                "Non-interactive only."
             ),
             "parameters": {
                 "type": "object",
@@ -146,6 +159,33 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_progress",
+            "description": (
+                "Write down what you have worked out or finished in this task. "
+                "Old tool results are removed from your context in a long task; "
+                "these notes never are. Record findings, decisions and what is "
+                "done or left, specifically enough to act on without re-reading. "
+                "Call it alongside your other tool calls, not on its own."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note": {
+                        "type": "string",
+                        "description": "What to add, e.g. 'auth.py done: login() compared the wrong field, fixed'.",
+                    },
+                    "replace": {
+                        "type": ["boolean", "string"],
+                        "description": "Replace all earlier notes with this one, to condense them.",
+                    },
+                },
+                "required": ["note"],
             },
         },
     },
@@ -388,6 +428,56 @@ def _coerce_bool(value: Any) -> bool:
     return bool(value)
 
 
+def _coerce_line(value: Any) -> int | None:
+    """A line number, or None when the model left it out or sent junk."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_file(executor: Executor, path: str, start: Any, end: Any) -> str:
+    """A file, or as much of the requested range as fits in one result.
+
+    Cut on a line boundary with the next line number spelled out, rather than
+    through `truncate`: dropping the middle of a source file leaves the model
+    editing code it was never shown, with no way to ask for the rest.
+    """
+    content = executor.read_file(path)
+    first, last = _coerce_line(start), _coerce_line(end)
+    if first is None and last is None and len(content) <= MAX_TOOL_RESULT_CHARS:
+        return content
+
+    # Split on "\n" only, so the numbers agree with the ones `search` reports.
+    lines = content.split("\n")
+    if len(lines) > 1 and lines[-1] == "":
+        lines.pop()
+    total = len(lines)
+
+    first = max(1, first or 1)
+    last = total if last is None else min(last, total)
+    if first > total:
+        return f"Error: start_line {first} is past the end of {path}, which has {total} lines."
+    if last < first:
+        return f"Error: end_line {last} is before start_line {first}."
+
+    shown: list[str] = []
+    size = 0
+    for line in lines[first - 1 : last]:
+        if shown and size + len(line) + 1 > MAX_TOOL_RESULT_CHARS:
+            break
+        shown.append(line)
+        size += len(line) + 1
+    stop = first + len(shown) - 1
+
+    # A single line can exceed the cap on its own (minified code).
+    body = truncate("\n".join(shown))
+    if first == 1 and stop == total:
+        return body
+    more = f" Continue with start_line={stop + 1}." if stop < total else ""
+    return f"{body}\n\n[Lines {first}-{stop} of {total} in {path}.{more}]"
+
+
 def _edit_file(
     executor: Executor, path: str, old: str, new: str, replace_all: Any
 ) -> str:
@@ -491,7 +581,9 @@ def execute_tool(name: Any, arguments: Any, executor: Executor) -> str:
             path, err = _require_str(args, "path")
             if err:
                 return f"Error: {err}"
-            return truncate(executor.read_file(path))
+            return _read_file(
+                executor, path, args.get("start_line"), args.get("end_line")
+            )
 
         if name == "write_file":
             path, err = _require_str(args, "path")
@@ -537,6 +629,14 @@ def execute_tool(name: Any, arguments: Any, executor: Executor) -> str:
             timeout = _coerce_timeout(args.get("timeout", DEFAULT_TIMEOUT))
             result = executor.run_shell(command, timeout=timeout)
             return truncate(format_shell_result(result))
+
+        if name == "update_progress":
+            # Nothing to store: the call itself is in the transcript, which is
+            # what trimming reads the notes back out of.
+            note, err = _require_str(args, "note")
+            if err:
+                return f"Error: {err}"
+            return "Noted." if note.strip() else "Error: the note was empty."
 
         if name == "task_complete":
             # The loop intercepts this before dispatch; handled here too so the

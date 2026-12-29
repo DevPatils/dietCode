@@ -123,7 +123,14 @@ def describe_tool_call(name: str, arguments: Any) -> tuple[str, str]:
         return "write", f"{args.get('path', '?')}   ({lines} lines, {len(content)} bytes)"
 
     if name == "read_file":
-        return "read", str(args.get("path", "?"))
+        path = str(args.get("path", "?"))
+        start, end = args.get("start_line"), args.get("end_line")
+        if start or end:
+            path += f"   (lines {start or 1}-{end or 'end'})"
+        return "read", path
+
+    if name == "update_progress":
+        return "note", str(args.get("note", ""))
 
     if name == "task_complete":
         return "done", str(args.get("summary", ""))
@@ -417,6 +424,21 @@ class Renderer:
             f"\n[{FAIL}] {glyph('cross')} token budget spent "
             f"({payload['tokens']:,}) [/{FAIL}] "
             f"[{MUTED}]raise it with --max-tokens[/{MUTED}]"
+        )
+
+    def _on_repeat_warning(self, payload: dict[str, Any]) -> None:
+        self._stop_status()
+        self.console.print(
+            f"[{WARN}]![/{WARN}] [{MUTED}]same {payload['name']} call, same result, "
+            f"{payload['count']} times; told it to try something else[/{MUTED}]"
+        )
+
+    def _on_stuck(self, payload: dict[str, Any]) -> None:
+        self._stop_status()
+        self.console.print(
+            f"\n[{FAIL}] {glyph('cross')} stopped: going in circles [/{FAIL}] "
+            f"[{MUTED}]the same call gave the same result {payload['count']} times"
+            f"[/{MUTED}]"
         )
 
     def _on_max_iterations(self, payload: dict[str, Any]) -> None:
@@ -756,7 +778,7 @@ def make_approver(console: Console, renderer: Renderer | None = None):
         if renderer is not None:
             renderer.close()  # stop the spinner before taking over the line
 
-        verb = {"run": "run", "write": "write to", "read": "read"}[request.action]
+        verb = {"run": "run", "write": "write to", "read": "read", "delete": "delete"}[request.action]
         style = risk_style[request.risk]
         console.print()
         console.print(

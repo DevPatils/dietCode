@@ -68,6 +68,14 @@ def test_litellm_style_model_prefix_is_stripped():
     )
 
 
+def test_the_benchmark_keeps_its_own_step_limit(monkeypatch):
+    """Raising the CLI default must not change what scores are measured with."""
+    monkeypatch.delenv("AGENT_MAX_ITERATIONS", raising=False)
+    assert CliAgent()._max_iterations == 12
+    monkeypatch.setenv("AGENT_MAX_ITERATIONS", "30")
+    assert CliAgent()._max_iterations == 30
+
+
 # -- SessionExecutor --------------------------------------------------------
 
 
@@ -196,6 +204,7 @@ def test_completed_task_reports_tokens_and_no_failure(session, tmp_path, monkeyp
     [
         ("complete", "none"),
         ("stopped", "none"),
+        ("stuck", "none"),
         ("max_iterations_reached", "agent_timeout"),
         ("error", "unknown_agent_error"),
     ],

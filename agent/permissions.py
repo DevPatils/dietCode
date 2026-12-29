@@ -47,7 +47,7 @@ class Decision(StrEnum):
 class Request:
     """One action awaiting approval."""
 
-    action: str  # run | write | read
+    action: str  # run | write | read | delete
     detail: str  # the command, or the path
     risk: Risk
     outside_root: bool = False
@@ -354,6 +354,22 @@ class PermissionGate:
                 else f"writing {path} was denied by the user"
             )
         self._inner.write_file(path, content)
+
+    def delete_file(self, path: str) -> None:
+        outside = self._outside_root(path)
+        request = Request(
+            action="delete",
+            detail=str(self._resolve(path)),
+            risk=Risk.DANGEROUS,
+            outside_root=outside,
+            root=str(self.root),
+        )
+        if not self._permitted(request):
+            raise SandboxError(f"deleting {path} was denied by the user")
+        self._inner.delete_file(path)
+
+    def environment(self) -> str:
+        return self._inner.environment()
 
     def close(self) -> None:
         self._inner.close()

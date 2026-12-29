@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.auth import AuthError, default_provider, get_provider, resolve_key
-from agent.loop import DEFAULT_MAX_ITERATIONS, DEFAULT_MODEL, agent_loop, make_client
+from agent.loop import DEFAULT_MODEL, agent_loop, make_client
 from agent.sandbox import DockerExecutor, SandboxError
 
 try:
@@ -47,6 +47,12 @@ except ImportError as exc:  # pragma: no cover - exercised only without the harn
         "terminal-bench is not installed in this interpreter. "
         "Install it with `pip install terminal-bench` (requires Python >= 3.12)."
     ) from exc
+
+
+# Separate from the CLI's default, which is 40: raising that must not change what
+# earlier scores were measured with, or how much quota a run can use. Override
+# with AGENT_MAX_ITERATIONS.
+BENCHMARK_MAX_ITERATIONS = 12
 
 
 def _credentials() -> tuple[str, str, str]:
@@ -116,12 +122,13 @@ class SessionExecutor(DockerExecutor):
         pass
 
 
-# Maps our loop's exit status onto the harness's enum. `stopped` and
+# Maps our loop's exit status onto the harness's enum. `stopped`, `stuck` and
 # `max_iterations_reached` are not harness failures -- the agent ran fine and
 # just did not finish, which shows up as a failed test, not an error.
 _FAILURE_MODES = {
     "complete": "NONE",
     "stopped": "NONE",
+    "stuck": "NONE",
     "max_iterations_reached": "AGENT_TIMEOUT",
     "budget_exhausted": "AGENT_TIMEOUT",
     "error": "UNKNOWN_AGENT_ERROR",
@@ -134,7 +141,7 @@ class CliAgent(BaseAgent):
     def __init__(
         self,
         model_name: str | None = None,
-        max_iterations: int = DEFAULT_MAX_ITERATIONS,
+        max_iterations: int = BENCHMARK_MAX_ITERATIONS,
         workdir: str = "/app",
         **kwargs: Any,
     ):

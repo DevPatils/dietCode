@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -128,6 +129,9 @@ class Executor(Protocol):
     def run_shell(self, command: str, timeout: int = DEFAULT_TIMEOUT) -> ShellResult: ...
     def read_file(self, path: str) -> str: ...
     def write_file(self, path: str, content: str) -> None: ...
+    def delete_file(self, path: str) -> None: ...
+    # What the model is told about where its commands run.
+    def environment(self) -> str: ...
     # Listing and searching live on the executor rather than in tools.py because
     # the two backends do them completely differently: the container has find
     # and grep, the host may be Windows and have neither.
@@ -199,6 +203,31 @@ class LocalExecutor:
             target.write_text(content, encoding="utf-8")
         except OSError as exc:
             raise SandboxError(f"could not write {path}: {exc}") from None
+
+    def delete_file(self, path: str) -> None:
+        # Not `rm`: the host may be Windows, where cmd.exe has no such command.
+        try:
+            self._resolve(path).unlink(missing_ok=True)
+        except OSError as exc:
+            raise SandboxError(f"could not remove {path}: {exc}") from None
+
+    def environment(self) -> str:
+        if os.name == "nt":
+            shell = (
+                "run_shell uses Windows cmd.exe, not a Unix shell. Use commands "
+                "that exist there (dir, type, findstr, del) rather than ls, cat, "
+                "grep or rm."
+            )
+        else:
+            shell = "run_shell uses /bin/sh."
+        return (
+            f"You are running directly on the user's own machine, not in a "
+            f"container, so changes to files are real.\n"
+            f"Operating system: {platform.system()} {platform.release()}\n"
+            f"Working directory: {self.workdir}\n"
+            f"{shell} Every command starts in the working directory: a `cd` does "
+            f"not carry over to the next command."
+        )
 
     def list_files(self, root: str = ".", limit: int = MAX_MATCHES * 4) -> list[str]:
         """Walk in Python, not the shell: the host may be Windows, which has
@@ -483,6 +512,19 @@ class DockerExecutor:
                 f"could not read {path}: {stderr.strip() or 'no such file'}"
             )
         return stdout
+
+    def delete_file(self, path: str) -> None:
+        result = self.run_shell(f"rm -f -- {shlex.quote(path)}")
+        if result.exit_code != 0:
+            raise SandboxError(f"could not remove {path}: {result.stderr.strip()}")
+
+    def environment(self) -> str:
+        return (
+            f"You are running inside a Linux container.\n"
+            f"Working directory: {self.workdir}\n"
+            f"run_shell uses sh, which may not be bash. A `cd` carries over to "
+            f"the next command."
+        )
 
     def list_files(self, root: str = ".", limit: int = MAX_MATCHES * 4) -> list[str]:
         """find(1) inside the container, with the generated directories pruned."""

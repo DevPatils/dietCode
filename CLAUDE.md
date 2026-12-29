@@ -60,6 +60,14 @@ wsl bash scripts/benchmark.sh broken-python   # one task
 A harness `0.00%` is ambiguous: check `total_input_tokens` in `results.json`. `null`
 means the harness failed before the agent ran, not that the agent failed.
 
+**The harness imports the adapter into `tb`'s own uv tool environment, not this
+project's venv.** Every provider SDK the adapter can reach has to be installed there
+(`uv tool install terminal-bench --with groq --with openai --with anthropic --with
+google-genai ...`). Splitting the providers onto their own SDKs broke the benchmark
+this way and no test caught it: `test_adapter.py` runs in the project env, where all
+four are present, so it passed while every task failed with `unknown_agent_error` and
+0 tokens. The adapter's `agent-logs/error.txt` is where that kind of failure says so.
+
 A green `python -m pytest` does **not** mean the adapter is tested: it skips silently
 on 3.11. Run the 3.13 command too before claiming the adapter works.
 
@@ -117,12 +125,12 @@ passed to `agent_loop`.** [adapters/terminal_bench.py](adapters/terminal_bench.p
 so the benchmark exercises the same code the CLI does. Adding a second implementation of
 any tool behaviour in the adapter defeats the entire design.
 
-`agent_loop` returns an `AgentResult` with status `complete` | `stopped` |
+`agent_loop` returns an `AgentResult` with status `complete` | `stopped` | `stuck` |
 `max_iterations_reached` | `budget_exhausted` | `error`, plus steps, tool-call counts
 and token usage. `.metrics()` is what feeds the README table.
 
-**Seven tools.** `read_file`, `write_file`, `edit_file`, `find_files`, `search`,
-`run_shell`, `task_complete`. `spawn_subagent` is an eighth, opt-in via `--subagents`.
+**Eight tools.** `read_file`, `write_file`, `edit_file`, `find_files`, `search`,
+`run_shell`, `update_progress`, `task_complete`. `spawn_subagent` is a ninth, opt-in via `--subagents`.
 
 - **`edit_file` never guesses.** A snippet matches exactly once or the call fails with
   a reason the model can act on, including a specific "the text is there but the
@@ -196,6 +204,23 @@ These encode failures already hit; changing them will silently break runs.
   messages into atomic blocks via `_blocks()` for exactly this reason: half a pair makes
   the API reject the entire request. It also drops any leading orphan `tool` message.
   Trimming applies to what is *sent*; `result.messages` keeps the full transcript.
+- **Trimming must never drop the user's latest message.** In a one-shot run it is the
+  oldest message there is, so trimming by age alone threw away the task itself and the
+  model carried on without one. Hence also `agent_loop(None, history=...)` to carry on
+  past the step limit: sending "continue" would make *that* the protected message.
+- **Shrink before dropping, and only what can be fetched again** (`_SHRINKABLE`). A
+  sub-agent's summary is the only copy of its work. A shortened shell result must not
+  tell the model to re-run the command, which may not be safe to repeat.
+- **Progress notes have no store.** `update_progress` returns "Noted." and does nothing
+  else; the call in the transcript *is* the note, and `trim_messages` reads it back out
+  when it drops the turn. That is why notes survive resume, and why a second copy kept
+  anywhere else would drift.
+- **The prompt never states the environment; the executor does** (`environment()`,
+  folded in by `with_environment`). It used to claim a Linux container on every run,
+  including on a Windows host.
+- **`_unwrap` must peel the permission gate as well as the snapshots.** The gate is the
+  outer layer, so stopping at it re-snapshotted every restore. Test undo against the
+  full stack, not the snapshotting layer alone.
 - **On `context_length_exceeded`, shrink relative to what was actually sent**, not to the
   configured budget. Halving a 48k budget when the real payload is 2k changes nothing and
   the retry sends an identical request. That exact bug was caught by a test.
@@ -245,8 +270,11 @@ These encode failures already hit; changing them will silently break runs.
 
 - **No agent framework**: a hand-rolled loop over each provider's own SDK. The
   primary is Groq, model `llama-3.3-70b-versatile`.
-- **Keep `max_iterations` at 10 to 15.** Groq's free tier is ~1,000 requests/day and each
-  loop step is one request.
+- **`max_iterations` is 40 for the CLI and 12 for the benchmark**
+  (`BENCHMARK_MAX_ITERATIONS`). The CLI's is a safety net, with stuck detection to end a
+  runaway early. The benchmark's stays low so scores stay comparable. Groq's free tier
+  is ~1,000 requests/day, one per loop step, and 100,000 tokens/day, which runs out
+  first.
 - **Never run the full 89-task suite while iterating**: a fixed 15 to 20 task subset.
 - Full-file overwrite is fine for `write_file`; no diff-based editing, no UI beyond CLI.
 

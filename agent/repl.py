@@ -33,7 +33,7 @@ from .loop import (
 )
 from .models import list_models, rank_models
 from .permissions import MODE_HELP, Mode
-from .prompts import Choice, choose, interactive
+from .prompts import Choice, choose, confirm, interactive
 from .sandbox import SandboxError
 from .sessions import SessionStore, describe, fork, list_sessions
 from .snapshots import SnapshotStore
@@ -685,6 +685,18 @@ class Session:
 
     def run_turn(self, task: str) -> None:
         self._scaffold_context()
+        status = self._run_loop(task)
+        while (
+            status == "max_iterations_reached"
+            and interactive()
+            and confirm(self.console, f"Used all {self.max_iterations} steps. Keep going?")
+        ):
+            # No new message: the request being worked on has to stay the latest
+            # one, because that is the one trimming never drops.
+            status = self._run_loop(None)
+
+    def _run_loop(self, task: str | None) -> str | None:
+        """One agent_loop call, recorded. Returns its status, or None if interrupted."""
         started = time.monotonic()
         try:
             result = agent_loop(
@@ -708,14 +720,15 @@ class Session:
             self.console.print(
                 f"\n[{WARN}]interrupted {glyph('dash')} turn discarded[/{WARN}]\n"
             )
-            return
+            return None
         finally:
             self.renderer.close()
 
         self.history = result.messages
         self.total_tokens += result.usage.get("total_tokens", 0)
         self.total_steps += result.steps
-        self.turns += 1
+        if task is not None:
+            self.turns += 1
         if self.store is not None:
             self.store.record_turn(
                 result.messages,
@@ -725,6 +738,7 @@ class Session:
                 model=self.model,
             )
         turn_footer(self.console, result, time.monotonic() - started)
+        return result.status
 
     def run(self) -> int:
         banner(

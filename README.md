@@ -196,7 +196,7 @@ own brief.
 | `--context-budget N` | trim the oldest turns above this prompt size (default 48000) |
 | `--yes` | approve every action without asking (dangerous) |
 | `--model NAME` | override the provider's default |
-| `--max-iterations N` | default 12 |
+| `--max-iterations N` | default 40; in a session it asks before going past it |
 | `--json` | print metrics as JSON |
 | `--quiet` | only print the final result |
 
@@ -235,10 +235,10 @@ either way.
 
 `agent_loop` calls the model, executes whatever tools it asks for, feeds the
 results back, and repeats until `task_complete`, a turn with no tool calls, or
-`max_iterations`.
+`max_iterations`, or it is caught repeating itself.
 
 **Tools:** `read_file`, `write_file`, `edit_file`, `find_files`, `search`,
-`run_shell`, `task_complete`, plus `spawn_subagent` behind `--subagents`.
+`run_shell`, `update_progress`, `task_complete`, plus `spawn_subagent` behind `--subagents`.
 
 `edit_file` replaces an exact snippet rather than rewriting the file, so a
 one-line change costs one line instead of four hundred. It refuses rather than
@@ -313,13 +313,28 @@ turns are dropped, always keeping tool calls and their results together (splitti
 a pair makes the API reject the whole request). Trimming applies to what is
 *sent*; the full transcript is still recorded.
 
+It trims by importance, not just age. Old file contents and command output are
+shortened first, since the agent can read a file again. Turns are dropped only if
+that is not enough, and your current request never is. Your earlier messages are
+carried over in short form, so a rule you gave three messages ago still holds.
+
+The agent keeps its own progress notes with `update_progress`: what it found, fixed
+and has left. Those survive trimming too, so losing an old file dump does not mean
+losing what it learned from it.
+
+A run also stops early when the agent goes in circles: the same call returning the
+same result, with no file changed in between, is warned about at three and ends the
+run at five.
+
 ## Benchmark
 
 **The harness does not run on Windows.** Use WSL or Linux:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh   # uv brings its own Python 3.13
-uv tool install terminal-bench
+# tb imports the adapter inside its own tool environment, so dietcode's
+# provider SDKs have to live there too, not just in your project venv.
+uv tool install terminal-bench   --with groq --with openai --with anthropic --with google-genai   --with rich --with prompt_toolkit --with keyring
 
 wsl bash scripts/benchmark.sh                 # hello-world
 wsl bash scripts/benchmark.sh broken-python   # a single task
@@ -353,7 +368,9 @@ the key as well in case the harness's isolated environment lacks python-dotenv.
 
 Use a fixed 15 to 20 task subset while iterating, not the full suite, and not
 repeatedly. Groq's free tier is ~1,000 requests/day and each task burns one
-request per loop step.
+request per loop step. It also caps tokens at 100,000 a day, which runs out first:
+one pass over the subset does not fit in a day. The benchmark keeps its own limit of
+12 steps; override it with `AGENT_MAX_ITERATIONS`.
 
 Per-task `metrics.json` and `transcript.json` are written into the harness's
 logging directory; they are the input to the failure-mode table below.

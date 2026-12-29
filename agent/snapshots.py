@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .permissions import PermissionGate
 from .sandbox import DEFAULT_TIMEOUT, Executor, SandboxError, ShellResult
 from .sessions import project_dir
 
@@ -126,9 +127,10 @@ class SnapshotStore:
         if not change.existed:
             # Undoing a create. Removed through the executor so it works in a
             # container as well as on the host.
-            result = executor.run_shell(f"rm -f -- {_quote(change.path)}")
-            if result.exit_code != 0:
-                return f"could not remove {change.path}: {result.stderr.strip()}"
+            try:
+                executor.delete_file(change.path)
+            except SandboxError as exc:
+                return str(exc)
             return f"removed {change.path}"
 
         if change.backup is None or not change.backup.exists():
@@ -164,14 +166,16 @@ class SnapshotStore:
         return lines
 
 
-def _quote(path: str) -> str:
-    return "'" + str(path).replace("'", "'\\''") + "'"
-
-
 def _unwrap(executor: Any) -> Any:
-    """Peel off any snapshotting layers, so an undo is not itself snapshotted."""
+    """Peel down to the real executor, so an undo is not itself snapshotted.
+
+    The permission gate has to come off too. It sits *outside* the snapshotting
+    layer, so stopping at it sent every restore back through the snapshots: a
+    single /undo flipped between two versions and /undo all never finished.
+    Nothing is lost by skipping it, since the user typed /undo themselves.
+    """
     seen = 0
-    while isinstance(executor, Snapshotting) and seen < 10:
+    while isinstance(executor, (Snapshotting, PermissionGate)) and seen < 10:
         executor = executor._inner
         seen += 1
     return executor

@@ -12,12 +12,12 @@
 #   wsl bash scripts/benchmark.sh subset             # the fixed scoring subset
 #   wsl bash scripts/benchmark.sh ""                 # all 81 tasks (don't, while iterating)
 #
-# Requires Docker running and GROQ_API_KEY in .env.
+# Requires Docker running and a provider's API key in .env. With several keys, choose
+# with DIETCODE_PROVIDER=anthropic; MODEL overrides that provider's default model.
 set -u
 
 TASK_ID="${1-hello-world}"
 DATASET="${DATASET:-terminal-bench-core==0.1.1}"
-MODEL="${MODEL:-llama-3.3-70b-versatile}"
 CONCURRENCY="${CONCURRENCY:-2}"
 
 # A fixed subset, per plannings.md: never iterate against all 81 tasks. Chosen to
@@ -73,12 +73,40 @@ fi
 
 # tb does not read .env. The adapter loads it too, but export here as well in
 # case tb's isolated environment has no python-dotenv.
-if [ -f .env ] && [ -z "${GROQ_API_KEY:-}" ]; then
-  export GROQ_API_KEY="$(grep -E '^GROQ_API_KEY=' .env | head -1 | cut -d= -f2- | tr -d '[:space:]')"
+key_var_for() {
+  case "$1" in
+    groq) echo GROQ_API_KEY ;;
+    gemini) echo GEMINI_API_KEY ;;
+    openai) echo OPENAI_API_KEY ;;
+    anthropic) echo ANTHROPIC_API_KEY ;;
+  esac
+}
+
+# Exports the provider's key from .env unless it is already set. Fails if neither.
+load_key() {
+  local var value
+  var="$(key_var_for "$1")"
+  [ -n "$var" ] || return 1
+  if [ -z "${!var:-}" ] && [ -f .env ]; then
+    value="$(grep -E "^$var=" .env | head -1 | cut -d= -f2- | tr -d "[:space:]\"'")"
+    [ -n "$value" ] && export "$var=$value"
+  fi
+  [ -n "${!var:-}" ]
+}
+
+if [ -n "${DIETCODE_PROVIDER:-}" ]; then
+  load_key "$DIETCODE_PROVIDER" || { echo "no API key for $DIETCODE_PROVIDER (put it in .env)"; exit 1; }
+else
+  for p in groq gemini openai anthropic; do
+    if load_key "$p"; then DIETCODE_PROVIDER="$p"; break; fi
+  done
+  [ -n "${DIETCODE_PROVIDER:-}" ] || { echo "no provider API key is set (put one in .env)"; exit 1; }
 fi
-if [ -z "${GROQ_API_KEY:-}" ]; then
-  echo "GROQ_API_KEY is not set (put it in .env)"
-  exit 1
+# Exported so the adapter cannot pick a different provider from a saved login.
+export DIETCODE_PROVIDER
+
+if [ -z "${MODEL:-}" ]; then
+  MODEL="$(sed -n "/^    \"$DIETCODE_PROVIDER\": Provider(/,/^    ),/s/.*default_model=\"\([^\"]*\)\".*/\1/p" agent/auth.py)"
 fi
 
 # Absolute, deliberately. tb finishes by printing output_path.absolute(), and on

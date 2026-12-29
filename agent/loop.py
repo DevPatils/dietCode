@@ -9,6 +9,7 @@ only thing that differs between them is which Executor gets passed in.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable, Sequence
@@ -17,14 +18,30 @@ from typing import Any
 
 from .providers import Completion, make_transport
 from .sandbox import Executor
-from .tools import TOOLS, execute_tool, extract_tool_calls_from_text
+from .tools import (
+    TOOLS,
+    _coerce_bool,
+    execute_tool,
+    extract_tool_calls_from_text,
+    parse_arguments,
+)
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 
-# Tight by default: Groq's free tier is ~1000 requests/day and a runaway loop
-# eats it in one sitting.
-DEFAULT_MAX_ITERATIONS = 12
+# A safety net, not a working limit: a multi-file change needs room to explore,
+# edit and re-test. What stops a runaway early is stuck detection, below. The
+# benchmark sets its own, lower number in adapters/terminal_bench.py.
+DEFAULT_MAX_ITERATIONS = 40
+
+# The same call returning the same result, with no file changed in between, is
+# a loop. Say so at the first number; end the run at the second.
+STUCK_WARN_AT = 3
+STUCK_STOP_AT = 5
+
+# From this many steps left, tell the model, so it can wrap up rather than be
+# cut off with files half edited.
+LOW_STEPS_WARNING = 3
 
 # Per-request ceiling. Long enough for a slow generation, short enough that a
 # wedged connection does not eat a benchmark task's whole time budget.
@@ -50,8 +67,8 @@ MAX_COMPLETION_DEFERRALS = 2
 # tokens-per-minute limit, not the model's context.
 DEFAULT_CONTEXT_BUDGET = int(os.environ.get("AGENT_CONTEXT_BUDGET", "48000"))
 
-SYSTEM_PROMPT = """You are a command-line coding agent working inside a sandboxed \
-Linux container. You complete the user's task by calling tools.
+SYSTEM_PROMPT = """You are a command-line coding agent. You complete the user's \
+task by calling tools.
 
 Rules:
 - Always invoke tools through the tool-calling API. Never write a call out as \
@@ -60,11 +77,16 @@ is not executed.
 - Work in small steps. Inspect the environment before changing it.
 - Use find_files to locate files and search to find code. They are cheaper and \
 more reliable than shelling out to find or grep.
+- read_file shows a long file in parts. Use search to find the line you need, \
+then read around it with start_line and end_line.
 - To change an existing file use edit_file, which replaces an exact snippet. \
 Only use write_file to create a new file or replace one outright: it rewrites \
 everything, which is expensive and easy to get wrong.
 - edit_file needs `old` to match the file exactly, whitespace included. If it \
 reports no match, read the file again rather than guessing.
+- In a task with several parts, record each finding and finished part with \
+update_progress as you go. Old tool results are removed to save space, so anything \
+you do not write down has to be worked out again.
 - Use run_shell to run commands and tests.
 - Verify your work before finishing: re-read files you wrote, run the tests, check \
 exit codes.
@@ -73,7 +95,12 @@ of what you did. Do not call it before that.
 - If a tool returns an error, read it carefully and correct your next call. Do not \
 repeat an identical failing call.
 
-You are graded on the final state of the container, not on your explanation."""
+You are judged on the final state of the files, not on your explanation."""
+
+# Marks the environment section, so a resumed session can have it replaced: a
+# conversation started in a container may be carried on directly on the host.
+ENVIRONMENT_HEADING = "--- Where you are running ---"
+ENVIRONMENT_END = "--- end of environment ---"
 
 # Files a project can leave for the agent, in the order they are looked for.
 # AGENTS.md is the emerging cross-tool convention; the others are what people
@@ -181,6 +208,25 @@ def with_project_context(system_prompt: str, context: str, source: str | None) -
     )
 
 
+def with_environment(system_prompt: str, executor: Any) -> str:
+    """Tell the model where its commands actually run.
+
+    The prompt used to claim a Linux container unconditionally, so on a Windows
+    host the model spent its steps on commands cmd.exe does not have. Only the
+    executor knows the truth, so it supplies the text.
+    """
+    describe = getattr(executor, "environment", None)
+    if not callable(describe):
+        return system_prompt
+    start = system_prompt.find(ENVIRONMENT_HEADING)
+    end = system_prompt.find(ENVIRONMENT_END)
+    if start != -1 and end > start:
+        before = system_prompt[:start].rstrip()
+        after = system_prompt[end + len(ENVIRONMENT_END) :]
+        system_prompt = before + after
+    return f"{system_prompt}\n\n{ENVIRONMENT_HEADING}\n{describe()}\n{ENVIRONMENT_END}"
+
+
 @dataclass
 class Usage:
     prompt_tokens: int = 0
@@ -207,7 +253,7 @@ class Usage:
 
 @dataclass
 class AgentResult:
-    # complete | stopped | max_iterations_reached | budget_exhausted | error
+    # complete | stopped | stuck | max_iterations_reached | budget_exhausted | error
     status: str
     summary: str = ""
     steps: int = 0
@@ -379,16 +425,152 @@ def _blocks(messages: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return grouped
 
 
+# Results the model can get again, or that matter only while fresh. Anything
+# else (a sub-agent's summary, a saved note) is short and the only copy.
+_SHRINKABLE = frozenset({"read_file", "find_files", "search", "run_shell"})
+MIN_SHRINK_CHARS = 600
+KEEP_RECENT_RESULTS = 4
+SHELL_TAIL_CHARS = 300
+
+# Room for the agent's own progress notes once the calls that made them are gone,
+# and how many turns may pass without one before it is reminded.
+MAX_PROGRESS_CHARS = 4000
+PROGRESS_REMINDER_AFTER = 3
+
+# Room for the user's earlier messages once their turns have been dropped.
+MAX_EARLIER_REQUESTS_CHARS = 4000
+
+
+def _shrunk_result(name: str, arguments: str, content: str) -> str:
+    """A one-line stand-in for an old tool result."""
+    what = f"{name} {arguments[:200]}"
+    if name == "run_shell":
+        # Not "run it again": a command may not be safe to repeat. The exit
+        # code is on the first line and the verdict is usually on the last.
+        first_line = content.split("\n", 1)[0][:100]
+        return (
+            f"[Old output of {what} shortened to save space.]\n"
+            f"{first_line}\n...\n{content[-SHELL_TAIL_CHARS:]}"
+        )
+    return (
+        f"[Old result of {what} removed to save space. Use your progress notes; "
+        f"call it again only if you need the contents themselves.]"
+    )
+
+
+def shrink_tool_results(
+    messages: Sequence[dict[str, Any]], budget: int
+) -> list[dict[str, Any]]:
+    """Shorten old tool results, oldest first, until the transcript fits.
+
+    File dumps and command output are nearly all of a long transcript and the
+    least valuable part of it. Shortening them keeps the record of *what was
+    done*, which dropping whole turns loses. Returns copies; the caller's
+    messages are the permanent transcript.
+    """
+    out = list(messages)
+    excess = estimate_tokens(out) - budget
+    if excess <= 0:
+        return out
+
+    results = [i for i, m in enumerate(out) if m.get("role") == "tool"]
+    protected = set(results[-KEEP_RECENT_RESULTS:])
+    # The model has not seen the newest batch yet, however many calls it had.
+    for i in reversed(range(len(out))):
+        if out[i].get("role") != "tool":
+            break
+        protected.add(i)
+
+    # Ids are only unique within a turn when the loop had to synthesize them,
+    # so match each result to the nearest call before it, not across the lot.
+    calls: dict[str, tuple[str, str]] = {}
+    for i, message in enumerate(out):
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            calls[call.get("id") or ""] = (
+                function.get("name") or "",
+                function.get("arguments") or "",
+            )
+        if message.get("role") != "tool" or i in protected:
+            continue
+        content = message.get("content") or ""
+        name, arguments = calls.get(message.get("tool_call_id") or "", ("", ""))
+        if name not in _SHRINKABLE or len(content) < MIN_SHRINK_CHARS:
+            continue
+        short = _shrunk_result(name, arguments, content)
+        if len(short) >= len(content):
+            continue
+        out[i] = {**message, "content": short}
+        excess -= len(content) // 4 - len(short) // 4
+        if excess <= 0:
+            break
+    return out
+
+
+def _progress_notes(messages: Sequence[dict[str, Any]]) -> list[tuple[int, str]]:
+    """The notes in force, each with the index of the message that made it."""
+    notes: list[tuple[int, str]] = []
+    for index, message in enumerate(messages):
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            if function.get("name") != "update_progress":
+                continue
+            args, err = parse_arguments(function.get("arguments"))
+            note = (args or {}).get("note")
+            if err or not isinstance(note, str) or not note.strip():
+                continue
+            if _coerce_bool((args or {}).get("replace")):
+                notes = []
+            notes.append((index, note.strip()))
+    return notes
+
+
+def _format_notes(notes: Sequence[str], limit: int) -> str:
+    """Newest kept first when they do not all fit."""
+    lines: list[str] = []
+    room = limit
+    for note in reversed(notes):
+        if len(note) > room:
+            if not lines:
+                lines.append(f"- {note[:room]}...")
+            break
+        lines.insert(0, f"- {note}")
+        room -= len(note)
+    return "\n".join(lines)
+
+
+def _earlier_requests(messages: Sequence[dict[str, Any]], limit: int) -> str:
+    """What the user said in turns that are being dropped, newest kept first.
+
+    A rule given three messages ago ("never touch the database") still holds,
+    and nothing else in the transcript records it.
+    """
+    lines: list[str] = []
+    for message in reversed(messages):
+        content = message.get("content")
+        if message.get("role") != "user" or not isinstance(content, str):
+            continue
+        text = " ".join(content.split())
+        if len(text) > limit // 2:
+            text = text[: limit // 2] + "..."
+        if not text or sum(map(len, lines)) + len(text) > limit:
+            break
+        lines.insert(0, f"- {text}")
+    return "\n".join(lines)
+
+
 def trim_messages(
     messages: Sequence[dict[str, Any]], budget: int
 ) -> tuple[list[dict[str, Any]], int]:
-    """Drop the oldest turns until the transcript fits. Returns (messages, dropped).
+    """Fit the transcript into the budget. Returns (messages, dropped).
 
-    Without this an interactive session grows until it exceeds the model's
-    context window, after which *every* subsequent request fails and the session
-    is unrecoverable.
+    By importance, not just age: old tool results are shortened first, and only
+    if that is not enough are the oldest turns dropped. The system prompt and
+    the user's latest message always survive. Without that last rule a long run
+    dropped its own task, which in a one-shot run is the oldest message there
+    is, and carried on without knowing what it had been asked to do.
     """
-    messages = list(messages)
+    messages = shrink_tool_results(messages, budget)
     if estimate_tokens(messages) <= budget:
         return messages, 0
 
@@ -398,37 +580,142 @@ def trim_messages(
         system, rest = [messages[0]], messages[1:]
 
     blocks = _blocks(rest)
-    kept: list[list[dict[str, Any]]] = []
-    total = estimate_tokens(system)
+    # The loop only ever adds a user message for a new request, so the last one
+    # is the task in hand.
+    request = next(
+        (i for i in reversed(range(len(blocks))) if blocks[i][0].get("role") == "user"),
+        None,
+    )
+    earlier_limit = min(MAX_EARLIER_REQUESTS_CHARS, budget // 2)
+    pinned = [*system, *(blocks[request] if request is not None else [])]
+    total = estimate_tokens(pinned)
+    if request:
+        # Only a conversation with earlier turns has anything to carry over.
+        total += len(_earlier_requests([m for b in blocks[:request] for m in b], earlier_limit)) // 4
+    notes_limit = min(MAX_PROGRESS_CHARS, budget)
+    total += len(_format_notes([n for _, n in _progress_notes(rest)], notes_limit)) // 4
 
     # Newest first: recent context is what the model needs to keep working.
-    for block in reversed(blocks):
-        cost = estimate_tokens(block)
-        if kept and total + cost > budget:
-            break
-        kept.insert(0, block)
-        total += cost
+    start = len(blocks)
+    while start > 0:
+        index = start - 1
+        if index != request:
+            cost = estimate_tokens(blocks[index])
+            if start < len(blocks) and total + cost > budget:
+                break
+            total += cost
+        start = index
 
     # A leading tool message would be an orphan once its assistant turn is gone.
-    while kept and kept[0] and kept[0][0].get("role") == "tool":
-        kept.pop(0)
+    while start < len(blocks) and blocks[start][0].get("role") == "tool":
+        start += 1
 
-    dropped_blocks = len(blocks) - len(kept)
-    if dropped_blocks <= 0:
+    dropped = [m for i, b in enumerate(blocks[:start]) if i != request for m in b]
+    if not dropped:
         return messages, 0
 
-    dropped_messages = sum(len(b) for b in blocks[: len(blocks) - len(kept)])
-    note = [
-        {
-            "role": "user",
-            "content": (
-                f"[{dropped_messages} earlier messages were dropped to stay within "
-                f"the context limit. Re-read any file you need rather than relying "
-                f"on memory of it.]"
-            ),
-        }
-    ]
-    return [*system, *note, *[m for block in kept for m in block]], dropped_messages
+    note = (
+        f"[{len(dropped)} earlier messages were dropped to stay within "
+        f"the context limit. Re-read any file you need rather than relying "
+        f"on memory of it.]"
+    )
+    earlier = _earlier_requests(dropped, earlier_limit)
+    if earlier:
+        note += (
+            f"\n\nWhat the user asked for earlier, oldest first. Any rules in "
+            f"here still apply:\n{earlier}"
+        )
+    # Only notes whose calls are going: the rest are still there to be read.
+    # Judged over the whole transcript, so one replaced later stays replaced.
+    cut = sum(len(b) for b in blocks[:start])
+    progress = _format_notes([n for i, n in _progress_notes(rest) if i < cut], notes_limit)
+    if progress:
+        note += f"\n\nYour own progress notes from those messages:\n{progress}"
+    kept = [m for block in blocks[start:] for m in block]
+    if request is not None and request < start:
+        kept = [*blocks[request], *kept]
+    return [*system, {"role": "user", "content": note}, *kept], len(dropped)
+
+
+class _RepeatTracker:
+    """Notices a model making the same call and getting the same answer.
+
+    Counted since the last file change, because re-running the tests after an
+    edit is work even when they fail the same way. Counted once per step, so
+    duplicates inside one batch are not mistaken for a loop.
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[tuple[str, str, str], tuple[int, int]] = {}
+
+    def record(self, step: int, name: str, arguments: Any, output: str) -> int:
+        """How many steps this exact call and result have now come up in."""
+        if name in ("write_file", "edit_file") and not output.startswith("Error:"):
+            self._seen.clear()
+            return 1
+        try:
+            parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+            key_args = json.dumps(parsed, sort_keys=True, default=str)
+        except ValueError:
+            key_args = str(arguments)
+        key = (name, key_args, output)
+        count, last_step = self._seen.get(key, (0, 0))
+        if last_step != step:
+            count += 1
+        self._seen[key] = (count, step)
+        return count
+
+
+def _with_progress_reminder(
+    sent: list[dict[str, Any]], messages: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Ask for notes while there is still something in view to note.
+
+    Only once results have started to go, and only in what is sent. Without it
+    a model reads ten files, loses the first five, and reads them again.
+    """
+    if not sent or sent[-1].get("role") != "tool":
+        return sent
+    notes = _progress_notes(messages)
+    if sum(len(n) for _, n in notes) > MAX_PROGRESS_CHARS:
+        text = (
+            "[Your progress notes are too long to keep in full. Condense them: call "
+            "update_progress with replace set to true and one complete summary.]"
+        )
+    else:
+        since = notes[-1][0] + 1 if notes else 0
+        turns = sum(1 for m in messages[since:] if m.get("role") == "assistant")
+        if turns < PROGRESS_REMINDER_AFTER:
+            return sent
+        text = (
+            "[Older tool results are now being removed from your context. Record what "
+            "you have found and finished with update_progress, alongside your next "
+            "call, or you will have to work it out again.]"
+        )
+    last = sent[-1]
+    return [*sent[:-1], {**last, "content": f"{last.get('content') or ''}\n\n{text}"}]
+
+
+def _with_steps_left(
+    messages: list[dict[str, Any]], step: int, max_steps: int
+) -> list[dict[str, Any]]:
+    """Add a wrap-up warning to the newest tool result, in what is sent only.
+
+    Not in the transcript: a later turn starts with a fresh allowance, and a
+    stale "2 steps left" in its history would be false.
+    """
+    left = max_steps - step + 1
+    if left > LOW_STEPS_WARNING or max_steps <= 2 * LOW_STEPS_WARNING:
+        return messages
+    if not messages or messages[-1].get("role") != "tool":
+        return messages
+    last = messages[-1]
+    warning = (
+        f"[{left} step{'' if left == 1 else 's'} left in this run, including this "
+        f"one. Finish if you can. If you cannot, leave the files in a working state "
+        f"and say plainly what is still to do instead of calling task_complete.]"
+    )
+    return [*messages[:-1], {**last, "content": f"{last.get('content') or ''}\n\n{warning}"}]
 
 
 def is_context_error(exc: Exception) -> bool:
@@ -669,7 +956,7 @@ def _call_llm(
 
 
 def agent_loop(
-    task: str,
+    task: str | None,
     executor: Executor,
     *,
     client: Any = None,
@@ -698,19 +985,33 @@ def agent_loop(
     not mutated, so an interrupted turn cannot leave the caller holding a
     transcript with unanswered tool calls in it.
 
+    `task` may be None to carry on with `history` as it stands, for a run that
+    hit its step limit. Sending "continue" instead would make that the user's
+    latest message, and the latest message is the one trimming protects.
+
     `extra_tool_handlers` is the hook the stretch-goal spawn_subagent tool plugs
     into -- it needs to recurse into agent_loop, which tools.py must not import.
     """
     client = client or make_client()
     handlers = extra_tool_handlers or {}
+    if task is None and not history:
+        raise ValueError("agent_loop needs a task or a history to continue from")
+    system_prompt = with_environment(system_prompt, executor)
     if history:
         messages = [dict(m) for m in history]
+        for message in messages:
+            if message.get("role") == "system" and ENVIRONMENT_HEADING in (
+                message.get("content") or ""
+            ):
+                message["content"] = with_environment(message["content"], executor)
         if not any(m.get("role") == "system" for m in messages):
             messages.insert(0, {"role": "system", "content": system_prompt})
     else:
         messages = [{"role": "system", "content": system_prompt}]
-    messages.append({"role": "user", "content": task})
+    if task is not None:
+        messages.append({"role": "user", "content": task})
     usage = Usage()
+    repeats = _RepeatTracker()
     total_tool_calls = 0
     tool_errors = 0
     recovered_tool_calls = 0
@@ -741,6 +1042,11 @@ def agent_loop(
         completion = None
         for context_attempt in range(2):
             sent, dropped = trim_messages(messages, context_budget)
+            if estimate_tokens(messages) > context_budget and any(
+                (t.get("function") or {}).get("name") == "update_progress" for t in tools
+            ):
+                sent = _with_progress_reminder(sent, messages)
+            sent = _with_steps_left(sent, step, max_iterations)
             if dropped:
                 emit("context_trimmed", step=step, dropped=dropped, budget=context_budget)
             try:
@@ -827,6 +1133,7 @@ def agent_loop(
             return result("stopped", content, step)
 
         tool_messages: list[dict[str, Any]] = []
+        stuck_on = ""
         completion: tuple[dict[str, Any], str] | None = None
 
         for call in calls:
@@ -836,8 +1143,6 @@ def agent_loop(
             emit("tool_call", step=step, name=name, arguments=arguments)
 
             if name == "task_complete":
-                from .tools import parse_arguments  # local: keeps the import graph flat
-
                 args, err = parse_arguments(arguments)
                 summary = ""
                 if not err and args is not None:
@@ -854,8 +1159,6 @@ def agent_loop(
                 continue
 
             if name in handlers:
-                from .tools import parse_arguments
-
                 args, err = parse_arguments(arguments)
                 if err or args is None:
                     output = f"Error: {err}"
@@ -870,6 +1173,16 @@ def agent_loop(
             if output.startswith("Error:"):
                 tool_errors += 1
             emit("tool_result", step=step, name=name, output=output)
+            count = repeats.record(step, name, arguments, output)
+            if count >= STUCK_STOP_AT:
+                stuck_on = f"{name} {arguments}"[:200]
+            elif count >= STUCK_WARN_AT:
+                output += (
+                    f"\n\n[You have now made this exact call {count} times and got "
+                    f"this exact result each time. Repeating it will not help: try "
+                    f"something different.]"
+                )
+                emit("repeat_warning", step=step, name=name, count=count)
             tool_messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": output}
             )
@@ -926,6 +1239,16 @@ def agent_loop(
                         "really is finished."
                     )
             emit("completion_deferred", step=step, summary=summary)
+
+        elif stuck_on:
+            # Checked only once every call in the batch has been answered, so
+            # the transcript stays valid and the session can carry on.
+            emit("stuck", step=step, call=stuck_on, count=STUCK_STOP_AT)
+            return result(
+                "stuck",
+                f"Stopped: the same call kept returning the same result ({stuck_on}).",
+                step,
+            )
 
     emit("max_iterations", step=max_iterations)
     return result("max_iterations_reached", last_summary, max_iterations)

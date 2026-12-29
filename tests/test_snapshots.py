@@ -214,6 +214,75 @@ def test_the_edit_tool_is_covered_by_the_same_interception(executor):
     assert (project / "a.py").read_text() == "keep\nchange me\n"
 
 
+# -- undo in the real stack: gate outside, snapshots inside -----------------
+
+
+@pytest.fixture
+def gated(project):
+    """The stack host mode actually builds. Every test above used the
+    snapshotting layer alone, which is how a broken /undo passed them all."""
+    from agent.permissions import Decision, PermissionGate, Policy
+
+    asked = []
+
+    def approver(request):
+        asked.append(request)
+        return Decision.NO
+
+    store = SnapshotStore(project=str(project), session_id="gated")
+    gate = PermissionGate(
+        Snapshotting(LocalExecutor(project), store),
+        root=project,
+        approver=approver,
+        policy=Policy.for_mode("accept-edits"),
+    )
+    return gate, store, project, asked
+
+
+def test_undo_through_the_gate_consumes_the_change(gated):
+    gate, store, project, asked = gated
+    (project / "a.py").write_text("v0", encoding="utf-8")
+    gate.write_file("a.py", "v1")
+
+    store.undo_last(gate)
+    assert (project / "a.py").read_text() == "v0"
+    assert store.changes == [], "the restore was itself snapshotted"
+    assert store.undo_last(gate) == []
+    assert asked == [], "the user typed /undo; asking again is noise"
+
+
+def test_undo_all_through_the_gate_terminates(gated, monkeypatch):
+    gate, store, project, _asked = gated
+    (project / "a.py").write_text("v0", encoding="utf-8")
+    gate.write_file("a.py", "v1")
+    gate.write_file("a.py", "v2")
+    gate.write_file("new.py", "x")
+
+    calls = []
+    real = store.undo_last
+
+    def counted(executor):
+        calls.append(1)
+        assert len(calls) <= 3, "undo_all is not terminating"
+        return real(executor)
+
+    monkeypatch.setattr(store, "undo_last", counted)
+    store.undo_all(gate)
+    assert (project / "a.py").read_text() == "v0"
+    assert not (project / "new.py").exists()
+
+
+def test_undoing_a_create_needs_no_shell(gated, monkeypatch):
+    """cmd.exe has no rm, so this silently depended on Git's being on PATH."""
+    gate, store, project, _asked = gated
+    gate.write_file("new.py", "x")
+    monkeypatch.setattr(
+        LocalExecutor, "run_shell", lambda *a, **k: pytest.fail("used the shell")
+    )
+    assert store.undo_last(gate) == ["removed new.py"]
+    assert not (project / "new.py").exists()
+
+
 # -- ordering against the permission gate -----------------------------------
 
 
