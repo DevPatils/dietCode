@@ -35,7 +35,15 @@ jobs:
       - name: Test
         # Docker tests skip themselves when no daemon is reachable, so this is
         # the same command everywhere. Ubuntu runners have one; Windows does not.
-        run: python -m pytest -q
+        #
+        # Failures are repeated as annotations, so they can be read on the run
+        # page instead of only in the full log.
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -rfE --tb=short 2>&1 | tee pytest.log && exit 0
+          grep -E "^(FAILED|ERROR|E  )" pytest.log | head -8 | sed 's/^/::error::/'
+          exit 1
 
       - name: Terminal-Bench adapter
         # Needs Python >= 3.12, so it only runs on the newer matrix entry.
