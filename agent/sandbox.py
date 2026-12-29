@@ -374,6 +374,11 @@ class DockerExecutor:
         docker = self._docker_path()
         argv = [docker, "run", "-d", "--name", self.container, "-w", self.workdir]
 
+        # An init process to reap finished background commands. `sleep` as PID 1
+        # does not, so each one kept its slot in --pids-limit for good, until
+        # the container could not start anything at all.
+        argv += ["--init"]
+
         # Labels make orphans findable; see sweep_orphans().
         argv += [
             "--label", f"{CONTAINER_LABEL}=1",

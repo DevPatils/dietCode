@@ -239,6 +239,18 @@ def test_a_fork_bomb_cannot_take_down_the_host():
 
 
 @requires_docker
+def test_finished_background_commands_free_their_slots():
+    ex = DockerExecutor(image="python:3.11-slim")
+    try:
+        ex.run_shell("for i in $(seq 1 10); do sleep 1 & done")
+        time.sleep(3)
+        zombies = ex.run_shell("grep -l '^State:.*Z' /proc/[0-9]*/status | wc -l")
+        assert zombies.stdout.strip() == "0"
+    finally:
+        ex.close()
+
+
+@requires_docker
 def test_network_can_be_cut_off():
     ex = DockerExecutor(image="python:3.11-slim", network="none")
     try:
