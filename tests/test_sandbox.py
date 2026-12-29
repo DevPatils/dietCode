@@ -14,9 +14,12 @@ def docker_available() -> bool:
     if not shutil.which("docker"):
         return False
     try:
-        return subprocess.run(
-            ["docker", "info"], capture_output=True, timeout=20
-        ).returncode == 0
+        # A Windows CI runner has a daemon that only runs Windows containers,
+        # which is no use here: the sandbox is always a Linux one.
+        info = subprocess.run(
+            ["docker", "info", "--format", "{{.OSType}}"], capture_output=True, timeout=20
+        )
+        return info.returncode == 0 and info.stdout.strip() == b"linux"
     except (subprocess.SubprocessError, OSError):
         return False
 

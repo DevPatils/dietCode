@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import time
+
 import pytest
 
 from agent.loop import (
@@ -215,9 +218,22 @@ def test_a_fork_bomb_cannot_take_down_the_host():
     Docker VM."""
     ex = DockerExecutor(image="python:3.11-slim", pids_limit=32, memory="256m")
     try:
-        ex.run_shell("for i in $(seq 1 200); do sleep 30 & done", timeout=20)
-        # The container survives and still answers.
-        assert ex.run_shell("echo alive", timeout=15).stdout.strip() == "alive"
+        ex.run_shell("for i in $(seq 1 200); do sleep 8 & done", timeout=20)
+        # Counted from the host: a full container may not have room to start
+        # even one more process, so asking it directly fails on some runtimes.
+        listing = subprocess.run(
+            ["docker", "top", ex.container], capture_output=True, text=True, timeout=20
+        )
+        assert listing.returncode == 0, listing.stderr
+        assert len(listing.stdout.splitlines()) - 1 <= 32
+
+        # And it recovers once the processes are gone.
+        deadline = time.monotonic() + 40
+        answer = ""
+        while answer != "alive" and time.monotonic() < deadline:
+            answer = ex.run_shell("echo alive", timeout=15).stdout.strip()
+            time.sleep(1)
+        assert answer == "alive"
     finally:
         ex.close()
 
