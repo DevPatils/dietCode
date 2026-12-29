@@ -271,6 +271,8 @@ def humanize_error(message: str, provider: str | None = None) -> tuple[str, str]
             f"retry in {retry.group(1)}" if retry else "too many requests just now"
         )
 
+    if "error code: 402" in low or "insufficient funds" in low:
+        return "out of credit", "add credit with your provider, or switch with /provider"
     if "api key" in low or "authentication" in low or "401" in low:
         return "API key rejected", _key_advice(provider)
     if "connection" in low or "timed out" in low or "timeout" in low:
@@ -817,7 +819,7 @@ def _side_by_side(left: list[Text], right: list[Text], console_width: int) -> Ta
 
 
 def _read_answer() -> str:
-    """Read the y/a/n answer so the user can see what they typed.
+    """Read the answer so the user can see what they typed.
 
     input() writes straight to the terminal while rich may still be repainting
     a spinner over the same line, so the keystrokes vanish and you end up
@@ -829,11 +831,11 @@ def _read_answer() -> str:
             from prompt_toolkit import prompt as pt_prompt
             from prompt_toolkit.formatted_text import ANSI
 
-            return pt_prompt(ANSI("  \x1b[1;91m>\x1b[0m ")).strip().lower()
-        return input("  > ").strip().lower()
+            return pt_prompt(ANSI("  \x1b[1;91m>\x1b[0m ")).strip()
+        return input("  > ").strip()
     except ImportError:
         try:
-            return input("  > ").strip().lower()
+            return input("  > ").strip()
         except (EOFError, KeyboardInterrupt):
             return "n"
     except (EOFError, KeyboardInterrupt):
@@ -885,16 +887,24 @@ def make_approver(console: Console, renderer: Renderer | None = None):
             f"  [{MUTED}][[/{MUTED}][{OK}]{enter}[/{OK}][{MUTED}]] yes  "
             f"[[/{MUTED}][{WARN}]n[/{WARN}][{MUTED}]] no[/{MUTED}]\n"
             f"  [{MUTED}][[/{MUTED}][{TOOL}]a[/{TOOL}][{MUTED}]] yes, and stop asking "
-            f"about {label} until I exit[/{MUTED}]"
+            f"about {label} until I exit[/{MUTED}]\n"
+            f"  [{MUTED}]or type what to do instead[/{MUTED}]"
         )
 
-        answer = _read_answer()
+        typed = _read_answer()
+        answer = typed.lower()
         if answer in ("a", "always"):
             console.print(f"  [{OK}]allowed; not asking again about {label}[/{OK}]\n")
             return Decision.ALWAYS
         if answer in ("y", "yes") or (answer == "" and safe_default):
             console.print(f"  [{OK}]allowed[/{OK}]\n")
             return Decision.ONCE
+        # Longer than a slip of the finger: it is an instruction, not a "no",
+        # and dropping it left the model carrying on without it.
+        if answer != "no" and len(answer) > 2:
+            request.reply = typed
+            console.print(f"  [{WARN}]not done; passing that on[/{WARN}]\n")
+            return Decision.NO
         console.print(f"  [{WARN}]denied[/{WARN}]\n")
         return Decision.NO
 

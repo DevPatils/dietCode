@@ -20,9 +20,12 @@ from .auth import (
     AuthError,
     default_provider,
     get_provider,
+    preferred_model,
     resolve_key,
+    set_default_provider,
+    set_preferred_model,
 )
-from .commands import auth_status, doctor, login, logout
+from .commands import auth_status, choose_model, doctor, login, logout
 from .loop import (
     DEFAULT_CONTEXT_BUDGET,
     DEFAULT_MAX_ITERATIONS,
@@ -31,7 +34,6 @@ from .loop import (
     estimate_tokens,
     make_client,
 )
-from .models import list_models, rank_models
 from .permissions import MODE_HELP, Mode
 from .prompts import Choice, choose, confirm, interactive
 from .sandbox import SandboxError
@@ -58,11 +60,11 @@ from .ui import (
 
 COMMANDS = {
     "/help": "show this help",
-    "/login": "save an API key, without leaving the session",
+    "/login": "add or replace an API key, then pick a model",
     "/logout": "forget a stored key",
     "/auth": "which providers are usable",
-    "/provider": "switch provider, e.g. /provider gemini",
-    "/model": "switch model, e.g. /model openai/gpt-oss-20b",
+    "/provider": "switch between your saved keys, e.g. /provider gemini",
+    "/model": "pick a model; it is remembered for next time",
     "/sessions": "past sessions in this project",
     "/fork": "branch this conversation into a new session",
     "/mode": "how much it may do before asking (manual, accept-edits, plan, auto)",
@@ -156,8 +158,11 @@ class Session:
         scaffold_context: bool = True,
         snapshots: SnapshotStore | None = None,
         project: str | None = None,
+        remember_model: bool = True,
     ):
         self.context_budget = context_budget
+        # Off with --base-url: that model id means nothing to the provider.
+        self.remember_model = remember_model
         self.max_total_tokens = max_total_tokens
         # Project instructions and sub-agent wiring, built once by the CLI.
         self.extras = extras or {}
@@ -294,6 +299,7 @@ class Session:
         self.client = make_client(
             api_key=api_key, base_url=spec.base_url, provider=self.provider
         )
+        self.remember_model = True  # any --base-url has just been left behind
         self.renderer.provider = self.provider
         # The tool schemas are provider-specific: what Groq needs, Gemini
         # rejects. Switching provider mid-session has to re-narrow them, or the
@@ -316,7 +322,7 @@ class Session:
         # next turn works without a restart.
         self.provider = default_provider()
         spec = get_provider(self.provider)
-        self.model = spec.default_model
+        self.model = preferred_model(self.provider)
         if self._rebuild_client():
             self.console.print(
                 f"[{NOTE}]now using {spec.label} {glyph('dot')} {self.model}[/{NOTE}]\n"
@@ -324,7 +330,9 @@ class Session:
 
     def _cmd_logout(self, args: list[str]) -> None:
         logout(self.console, args[0] if args else None)
-        self.provider = default_provider()
+        previous, self.provider = self.provider, default_provider()
+        if self.provider != previous:
+            self.model = preferred_model(self.provider)
         self._rebuild_client()
         self.console.print()
 
@@ -347,10 +355,11 @@ class Session:
                         spec.label,
                         # Say which ones are ready to use: switching to a
                         # provider with no key just bounces you back.
-                        f"{spec.default_model}"
-                        + ("" if resolve_key(spec.name)[0] else f"  {glyph('dash')} no key"),
+                        f"{preferred_model(spec.name)}"
+                        if resolve_key(spec.name)[0]
+                        else "no key yet",
                     )
-                    for spec in PROVIDERS.values()
+                    for spec in map(get_provider, PROVIDERS)
                 ],
                 selected=self.provider,
             )
@@ -364,11 +373,17 @@ class Session:
             self.console.print(f"[red1]{exc}[/red1]\n")
             return
 
+        if interactive() and not resolve_key(spec.name)[0]:
+            self.console.print(f"[{MUTED}]no key for {spec.label} yet[/{MUTED}]")
+            self._cmd_login([spec.name])
+            return
+
         previous, previous_model = self.provider, self.model
-        self.provider, self.model = spec.name, spec.default_model
+        self.provider, self.model = spec.name, preferred_model(spec.name)
         if not self._rebuild_client():
             self.provider, self.model = previous, previous_model
             return
+        set_default_provider(spec.name)
         # The conversation carries over: switching model mid-task is the point,
         # and the transcript is provider-independent.
         self.console.print(
@@ -379,49 +394,25 @@ class Session:
         if not args:
             self._pick_model()
             return
-        self.model = args[0]
-        self.console.print(f"[{NOTE}]model set to {self.model}[/{NOTE}]\n")
+        self._set_model(args[0])
+
+    def _set_model(self, model: str) -> None:
+        self.model = model
+        if self.remember_model:
+            set_preferred_model(self.provider, model)
+        self.console.print(f"[{NOTE}]model set to {model}[/{NOTE}]\n")
 
     def _pick_model(self) -> None:
-        """Choose from what this provider actually serves.
-
-        Typing a model id blind is how you find out about a 404 three seconds
-        into a run; the list comes from the provider, so anything on it works.
-        """
-        spec = get_provider(self.provider)
         self.console.print(f"[{MUTED}]currently {self.model}[/{MUTED}]")
         if not interactive():
             return
-        self.console.print(
-            f"[{MUTED}]asking {spec.label} what else it offers"
-            f"{glyph('ellipsis')}[/{MUTED}]"
-        )
-        available, error = list_models(self.client, self.provider)
-        if error:
-            self.console.print(
-                f"[{WARN}]could not reach the model list[/{WARN}] "
-                f"[{MUTED}]{glyph('dash')} showing known-good ids[/{MUTED}]"
-            )
-
-        ranked = rank_models(available, spec.default_model)
-        chosen = choose(
-            self.console,
-            f"{spec.label} model",
-            [
-                Choice(
-                    name,
-                    name,
-                    "recommended" if name == spec.default_model else "",
-                )
-                for name in ranked
-            ],
-            selected=self.model,
+        chosen = choose_model(
+            self.console, self.client, get_provider(self.provider), self.model
         )
         if chosen is None:
             self.console.print()
             return
-        self.model = chosen
-        self.console.print(f"[{NOTE}]model set to {self.model}[/{NOTE}]\n")
+        self._set_model(chosen)
 
     # -- sessions -----------------------------------------------------------
 
@@ -723,6 +714,8 @@ class Session:
             # tool calls that were never answered is rejected by the API on the
             # next request.
             self.renderer.close()
+            # A reply typed during the discarded turn was about that turn.
+            getattr(self.executor, "take_replies", list)()
             self.console.print(
                 f"\n[{WARN}]interrupted {glyph('dash')} turn discarded[/{WARN}]\n"
             )

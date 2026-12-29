@@ -191,6 +191,8 @@ def test_every_provider_default_is_a_model_the_picker_would_show():
     from agent.auth import PROVIDERS
 
     for spec in PROVIDERS.values():
+        if spec.name == "other":
+            continue  # has no default: the model is picked at login
         assert is_chat_model(spec.default_model), spec.name
         assert spec.default_model in FALLBACK_MODELS[spec.name], spec.name
 

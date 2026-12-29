@@ -54,6 +54,18 @@ class Request:
     outside_root: bool = False
     root: str = ""
     folder: str = ""  # for a request outside the root: the folder it is about
+    reply: str = ""  # what the user typed instead of yes or no
+
+    def refusal(self, plain: str) -> str:
+        """What to tell the model after a no.
+
+        Not the user's words themselves: a model rightly distrusts orders found
+        in tool output, and one ignored a typed correction for that reason. The
+        loop sends them as a user message instead, via `take_replies`.
+        """
+        if not self.reply:
+            return plain
+        return "Not done. The user sent a message instead of approving; read it next."
 
     @property
     def remember_keys(self) -> frozenset[str]:
@@ -371,7 +383,13 @@ class PermissionGate:
         self.policy = policy or Policy()
         self._remembered: set[str] = set()
         self.denied_count = 0
+        self._replies: list[str] = []
         self.approved: list[Request] = []
+
+    def take_replies(self) -> list[str]:
+        """What the user typed at a prompt instead of an answer, handed over once."""
+        replies, self._replies = self._replies, []
+        return replies
 
     # -- decisions ----------------------------------------------------------
 
@@ -394,6 +412,12 @@ class PermissionGate:
         if self.policy.read_only and request.risk is not Risk.READ_ONLY:
             # Plan mode. Refused without asking: the whole point is that this
             # turn cannot change anything, so a prompt would be theatre.
+            self.denied_count += 1
+            return False
+        if self._replies:
+            # They have just said to do something else. The rest of this batch
+            # was planned before that, so do not ask about it or do it.
+            request.reply = self._replies[-1]
             self.denied_count += 1
             return False
         if self.policy.yes_to_everything:
@@ -422,6 +446,8 @@ class PermissionGate:
             self._remembered |= request.remember_keys
         if decision is Decision.NO:
             self.denied_count += 1
+            if request.reply:
+                self._replies.append(request.reply)
             return False
         self.approved.append(request)
         return True
@@ -440,8 +466,10 @@ class PermissionGate:
                     "Plan mode: nothing may be run or changed. Describe what you "
                     "would do instead, then stop."
                     if self.policy.read_only
-                    else "Denied by the user. Do not retry this command; either "
-                    "explain why it is needed or try a different approach."
+                    else request.refusal(
+                        "Denied by the user. Do not retry this command; either "
+                        "explain why it is needed or try a different approach."
+                    )
                 ),
                 exit_code=DENIED_EXIT_CODE,
             )
@@ -461,7 +489,7 @@ class PermissionGate:
             folder=str(self._resolve(path).parent),
         )
         if not self._permitted(request):
-            raise SandboxError(f"reading {path} was denied by the user")
+            raise SandboxError(request.refusal(f"reading {path} was denied by the user"))
         return self._inner.read_file(path)
 
     def list_files(self, root: str = ".", limit: int = 800) -> list[str]:
@@ -474,7 +502,9 @@ class PermissionGate:
                 folder=str(self._resolve(root)),
             )
             if not self._permitted(request):
-                raise SandboxError(f"listing {root} was denied by the user")
+                raise SandboxError(
+                    request.refusal(f"listing {root} was denied by the user")
+                )
         return self._inner.list_files(root, limit)
 
     def search(
@@ -487,7 +517,9 @@ class PermissionGate:
                 folder=str(self._resolve(root)),
             )
             if not self._permitted(request):
-                raise SandboxError(f"searching {root} was denied by the user")
+                raise SandboxError(
+                    request.refusal(f"searching {root} was denied by the user")
+                )
         return self._inner.search(pattern, root, glob, limit)
 
     def write_file(self, path: str, content: str) -> None:
@@ -505,7 +537,7 @@ class PermissionGate:
                 f"Plan mode: {path} was not written. Nothing may be changed this "
                 f"turn -- describe the change instead."
                 if self.policy.read_only
-                else f"writing {path} was denied by the user"
+                else request.refusal(f"writing {path} was denied by the user")
             )
         self._inner.write_file(path, content)
 
@@ -520,7 +552,7 @@ class PermissionGate:
             folder=str(self._resolve(path).parent),
         )
         if not self._permitted(request):
-            raise SandboxError(f"deleting {path} was denied by the user")
+            raise SandboxError(request.refusal(f"deleting {path} was denied by the user"))
         self._inner.delete_file(path)
 
     def environment(self) -> str:

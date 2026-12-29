@@ -95,7 +95,10 @@ def test_every_request_of_a_40_step_run_contains_the_task(executor, tmp_path, re
     assert result.status == "complete"
     assert len(client.calls) == 40
     for sent in client.calls:
-        assert [m.get("content") for m in sent].count(TASK) == 1
+        # Its own paragraph, not its own message: the note about dropped
+        # messages comes just before it, and some services glue the two.
+        asked = "\n\n".join(m["content"] for m in sent if m["role"] == "user")
+        assert asked.split("\n\n").count(TASK) == 1
         assert_valid(sent)
 
 

@@ -308,7 +308,7 @@ def make_client(
     # A custom endpoint means someone is pointing at Ollama, vLLM or
     # OpenRouter, all of which serve the OpenAI protocol whatever the provider
     # setting says.
-    custom = base_url and provider in ("openai", "groq") and base_url != GROQ_BASE_URL
+    custom = base_url and provider in ("openai", "groq", "vercel", "other") and base_url != GROQ_BASE_URL
     return make_transport(
         provider, key, base_url=base_url if custom else None, timeout=timeout
     )
@@ -323,6 +323,8 @@ def _provider_for(base_url: str) -> str:
         return "gemini"
     if "anthropic.com" in host:
         return "anthropic"
+    if "ai-gateway.vercel.sh" in host:
+        return "vercel"
     return "openai"
 
 
@@ -891,6 +893,28 @@ def _from_stream(stream: Any, on_text: Callable[[str], None] | None) -> Completi
     return Completion(content="".join(parts), tool_calls=calls, usage=usage)
 
 
+def join_user_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Put a blank line between user messages that sit back to back.
+
+    A turn that fails leaves its message with no reply after it. Some services
+    then glue the next one straight on: "a project named mytodo" and "hello"
+    reached the model as "mytodohello", and it created that folder.
+    """
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if (
+            out
+            and message.get("role") == "user" == out[-1].get("role")
+            and isinstance(message.get("content"), str)
+            and isinstance(out[-1].get("content"), str)
+        ):
+            joined = f"{out[-1]['content']}\n\n{message['content']}"
+            out[-1] = {**out[-1], "content": joined}
+        else:
+            out.append(message)
+    return out
+
+
 def _call_llm(
     client: Any,
     model: str,
@@ -906,6 +930,7 @@ def _call_llm(
     Rate limits and connection blips are normal conditions here, not errors
     worth ending a benchmark task over.
     """
+    messages = join_user_messages(messages)
     delay = 3.0
     last_exc: Exception | None = None
     include_usage = True
@@ -1218,6 +1243,13 @@ def agent_loop(
             )
 
         messages.extend(tool_messages)
+
+        # Typed at a permission prompt in place of yes or no. A real user
+        # message, because that is what it is, and a turn nobody may end early.
+        replies = getattr(executor, "take_replies", list)()
+        if replies:
+            messages.append({"role": "user", "content": "\n\n".join(replies)})
+            continue
 
         if completion is not None:
             call, summary = completion

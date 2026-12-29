@@ -67,6 +67,13 @@ FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
         "claude-haiku-4-5-20251001",
         "claude-fable-5",
     ),
+    "vercel": (
+        "anthropic/claude-sonnet-5.6",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-5.4-mini",
+        "google/gemini-3.5-flash",
+        "openai/gpt-oss-120b",
+    ),
 }
 
 

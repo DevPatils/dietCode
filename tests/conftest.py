@@ -14,6 +14,21 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def own_settings(monkeypatch, tmp_path_factory):
+    """Never read or write the developer's own ~/.dietcode settings.
+
+    /model and /provider save what they are given, so a test that merely runs
+    one would otherwise change which model the developer's next session uses.
+    """
+    from agent import auth
+
+    home = tmp_path_factory.mktemp("dietcode-home")
+    monkeypatch.setattr(auth, "CONFIG_DIR", home)
+    monkeypatch.setattr(auth, "CREDENTIALS_FILE", home / "credentials.json")
+    monkeypatch.setattr(auth, "CONFIG_FILE", home / "config.json")
+
+
+@pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     """Any real HTTP request fails the test that made it.
 

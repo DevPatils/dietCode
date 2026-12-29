@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import os
 import signal
 import sys
 import time
@@ -23,7 +24,14 @@ from typing import Any
 from rich.console import Console
 
 from . import __version__
-from .auth import PROVIDERS, AuthError, default_provider, get_provider, resolve_key
+from .auth import (
+    PROVIDERS,
+    AuthError,
+    default_provider,
+    get_provider,
+    preferred_model,
+    resolve_key,
+)
 from .commands import auth_status, doctor, login, logout
 from .loop import (
     DEFAULT_CONTEXT_BUDGET,
@@ -79,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(PROVIDERS),
         help="which API to use (default: your saved login)",
     )
-    model.add_argument("--model", help="override the provider's default model")
+    model.add_argument("--model", help="use this model for this run only")
     model.add_argument("--base-url", help="use an OpenAI-compatible endpoint directly")
     model.add_argument("--max-iterations", type=int, default=DEFAULT_MAX_ITERATIONS)
     model.add_argument(
@@ -228,8 +236,13 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dietcode", add_help=True)
     subs = parser.add_subparsers(dest="command", required=True)
 
-    p_login = subs.add_parser("login", help="save an API key for a provider")
-    p_login.add_argument("provider", nargs="?", choices=sorted(PROVIDERS))
+    p_login = subs.add_parser("login", help="save an API key and pick a model")
+    p_login.add_argument(
+        "provider",
+        nargs="?",
+        choices=sorted(PROVIDERS),
+        help="usually not needed: the key says whose it is",
+    )
     p_login.add_argument("--key", help="the API key (otherwise prompted, hidden)")
     p_login.add_argument(
         "--no-check",
@@ -252,13 +265,23 @@ def resolve_model_config(args: argparse.Namespace) -> tuple[str, str, str]:
     spec = get_provider(provider_name)
 
     api_key, source = resolve_key(provider_name)
+    if not api_key and not args.provider and not os.environ.get("DIETCODE_PROVIDER"):
+        # Naming one here would read as "you need a Groq key" to someone
+        # holding a different one.
+        raise AuthError(
+            "no API key saved yet.\n"
+            "Run `dietcode login` and paste a key from any AI provider."
+        )
     if not api_key:
         raise AuthError(
             f"no credentials for {spec.label}.\n"
             f"Run `dietcode login {spec.name}`, or set ${spec.env_var}."
         )
     del source
-    return api_key, args.base_url or spec.base_url, args.model or spec.default_model
+    # A remembered model belongs to the provider's own service, not to whatever
+    # --base-url points at.
+    model = spec.default_model if args.base_url else preferred_model(provider_name)
+    return api_key, args.base_url or spec.base_url, args.model or model
 
 
 def wants_sandbox(args: argparse.Namespace) -> bool:
@@ -668,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
             store=store,
             history=history,
             snapshots=snapshots,
+            remember_model=not args.base_url,
             project=str(Path(args.workdir).resolve()),
             scaffold_context=getattr(args, "context", True) and not wants_sandbox(args),
         ).run()

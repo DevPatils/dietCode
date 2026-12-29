@@ -50,6 +50,7 @@ class ApiError(Exception):
         (None, True),
         (ApiError("Invalid API Key", status_code=401), False),
         (ApiError("API key not valid. Please pass a valid API key.", code=400), False),
+        (ApiError("Incorrect API key provided", status_code=400), False),
         (ApiError("missing scopes: api.model.read", status_code=401), None),
         (ApiError("forbidden", status_code=403), None),
         (ApiError("bad request", code=400), None),
@@ -250,3 +251,47 @@ def test_the_prompt_says_what_always_means(console, monkeypatch):
     assert "stop asking about all file edits in this project folder" in text
     assert "stop asking about `python` commands" in text
     assert "allow *" not in text
+
+
+# -- typing an instruction where a yes or no was expected --------------------
+
+
+@pytest.mark.parametrize("act", ["run", "write"])
+def test_an_instruction_at_the_prompt_reaches_the_model(tmp_path, console, monkeypatch, act):
+    """As a user message: a model ignores orders that arrive as tool output."""
+    from agent.loop import agent_loop
+    from tests.fake_llm import FakeClient, tool_call, turn
+
+    asked = []
+    monkeypatch.setattr("agent.ui._read_answer", lambda: asked.append(1) or "Call it only MyTodo")
+    gate = PermissionGate(LocalExecutor(tmp_path), root=tmp_path, approver=make_approver(console))
+    first = (
+        tool_call("run_shell", {"command": "mkdir wrong"}, "a")
+        if act == "run"
+        else tool_call("write_file", {"path": "wrong", "content": "x"}, "a")
+    )
+    client = FakeClient(
+        [
+            turn(
+                first,
+                tool_call("write_file", {"path": "also-wrong", "content": "x"}, "b"),
+                tool_call("task_complete", {"summary": "all done"}, "c"),
+            ),
+            turn(tool_call("task_complete", {"summary": "ok"}, "d")),
+        ]
+    )
+    result = agent_loop("make a project", gate, client=client)
+
+    assert client.calls[1][-1] == {"role": "user", "content": "Call it only MyTodo"}
+    assert result.steps == 2, "it claimed to be done before reading the reply"
+    assert not list(tmp_path.iterdir()), "typing something is not approval"
+    assert len(asked) == 1, "asked about work the user had just redirected"
+    assert gate.take_replies() == [], "handed over once"
+
+
+@pytest.mark.parametrize("answer", ["n", "no", "NO", "x", "yy"])
+def test_a_plain_no_or_a_slip_is_just_a_no(console, monkeypatch, answer):
+    monkeypatch.setattr("agent.ui._read_answer", lambda: answer)
+    request = Request(action="run", detail="make", risk=Risk.MODIFIES)
+    assert make_approver(console)(request) is Decision.NO
+    assert request.reply == ""

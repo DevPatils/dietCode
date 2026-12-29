@@ -89,7 +89,9 @@ turn's `.messages` back in as `history`, which is the *only* behavioural differe
 a transcript containing unanswered tool calls (which the API rejects).
 
 `agent/providers/` holds one transport per provider, each on that provider's own SDK:
-`groq_api.py`, `openai_api.py`, `gemini_api.py`, `anthropic_api.py`. `_openai_shape.py`
+`groq_api.py`, `openai_api.py`, `gemini_api.py`, `anthropic_api.py`, and `vercel_api.py`
+(the AI Gateway) and `other_api.py` (any address the user gives), both thin subclasses
+of the OpenAI one. `_openai_shape.py`
 is the response reassembly the first two share, since they differ in package and
 exception hierarchy but not in wire format. `make_client` returns a transport.
 
@@ -259,6 +261,13 @@ These encode failures already hit; changing them will silently break runs.
 - **A program being read-only does not make the command read-only.** `find . -delete`,
   `env rm x`, `sort -o f` and `git branch -D` all ran without asking because only the
   program name was checked. `_arguments_read_only` looks at the rest; when unsure, ask.
+- **What the user types at a permission prompt is a user message, not tool output.**
+  Put in the tool result, Claude refused it as a possible injection ("that came from the
+  tool output, not from you") and carried on with the wrong folder name. The gate holds
+  it, `take_replies` hands it to the loop, and the rest of that batch is not run.
+- **Back-to-back user messages are joined with a blank line before sending**
+  (`join_user_messages`). A failed turn leaves its message unanswered, and services glue
+  the next one on: "named mytodo" + "hello" created a folder called `mytodohello`.
 - **"Always allow" must never grant more than its label says.** `remember_keys` is what
   is granted and `remember_label` is what the user reads. Every program in a compound
   command needs approval (`ls` must not cover `ls && rm`), and when `command_programs`
@@ -269,6 +278,13 @@ These encode failures already hit; changing them will silently break runs.
 - **Every package under `agent/` must be listed in `pyproject.toml`.** `agent.providers`
   was missing and 0.7.0 crashed on import for everyone who installed it, while the suite
   passed, because tests import from the checkout. CI now installs the built wheel.
+- **Never send a key to a provider it may not belong to.** `detect_provider` only
+  answers for prefixes that belong to one company; a bare `sk-` is used by several, so
+  the user is asked. A key recognised as someone else's is not checked with the named
+  provider without asking. A gateway key was once sent to Anthropic this way.
+- **The remembered model is per provider, and never applies to `--base-url`.**
+  `preferred_model` is what the CLI uses; the benchmark adapter uses its own default, so
+  a developer's `/model` choice cannot change scores. `--model` is not remembered.
 - **A picker with no terminal cancels; it never guesses.** `prompts.choose` returns
   `None` when stdin is not a tty. Returning the first option would silently change a
   provider or model in a scripted run.

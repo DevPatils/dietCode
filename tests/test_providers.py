@@ -83,7 +83,8 @@ def test_every_configured_provider_has_a_transport():
     from agent.auth import PROVIDERS
 
     for name in PROVIDERS:
-        assert transport(name).provider == name
+        address = "http://localhost:1/v1" if name == "other" else None
+        assert make_transport(name, "test-key", base_url=address).provider == name
 
 
 def test_an_unknown_provider_says_what_is_known():

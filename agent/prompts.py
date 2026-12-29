@@ -267,6 +267,18 @@ def ask_secret(label: str) -> str:
         return ""
 
 
+def ask_text(question: str) -> str:
+    """One line of ordinary text, or "" if cancelled or there is nobody to ask."""
+    if not interactive():
+        return ""
+    try:
+        from prompt_toolkit import prompt as pt_prompt
+
+        return pt_prompt(f"{question}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
 def confirm(console: Console, question: str, default: bool = True) -> bool:
     """A yes/no that shows what you typed.
 

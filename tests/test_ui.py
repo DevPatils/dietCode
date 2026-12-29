@@ -638,9 +638,9 @@ def test_model_picker_offers_what_the_provider_serves(session, monkeypatch):
         return "llama-3.1-8b-instant"
 
     monkeypatch.setattr("agent.repl.interactive", lambda: True)
-    monkeypatch.setattr("agent.repl.choose", fake_choose)
+    monkeypatch.setattr("agent.commands.choose", fake_choose)
     monkeypatch.setattr(
-        "agent.repl.list_models", lambda *_a: (["llama-3.1-8b-instant", "other"], None)
+        "agent.commands.list_models", lambda *_a: (["llama-3.1-8b-instant", "other"], None)
     )
     session.provider = "groq"
     session.model = "llama-3.3-70b-versatile"
@@ -653,8 +653,8 @@ def test_model_picker_offers_what_the_provider_serves(session, monkeypatch):
 
 def test_cancelling_the_model_picker_keeps_the_current_model(session, monkeypatch):
     monkeypatch.setattr("agent.repl.interactive", lambda: True)
-    monkeypatch.setattr("agent.repl.choose", lambda *a, **k: None)
-    monkeypatch.setattr("agent.repl.list_models", lambda *_a: (["a", "b"], None))
+    monkeypatch.setattr("agent.commands.choose", lambda *a, **k: None)
+    monkeypatch.setattr("agent.commands.list_models", lambda *_a: (["a", "b"], None))
     session.model = "keep-me"
     session.handle_command("/model")
     assert session.model == "keep-me"
@@ -662,8 +662,8 @@ def test_cancelling_the_model_picker_keeps_the_current_model(session, monkeypatc
 
 def test_model_picker_says_so_when_the_list_could_not_be_fetched(session, monkeypatch):
     monkeypatch.setattr("agent.repl.interactive", lambda: True)
-    monkeypatch.setattr("agent.repl.choose", lambda *a, **k: None)
-    monkeypatch.setattr("agent.repl.list_models", lambda *_a: (["a"], "offline"))
+    monkeypatch.setattr("agent.commands.choose", lambda *a, **k: None)
+    monkeypatch.setattr("agent.commands.list_models", lambda *_a: (["a"], "offline"))
     session.handle_command("/model")
     assert "could not reach the model list" in output(session.console)
 

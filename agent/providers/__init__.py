@@ -30,6 +30,8 @@ _TRANSPORTS = {
     "openai": ("agent.providers.openai_api", "OpenAITransport"),
     "gemini": ("agent.providers.gemini_api", "GeminiTransport"),
     "anthropic": ("agent.providers.anthropic_api", "AnthropicTransport"),
+    "vercel": ("agent.providers.vercel_api", "VercelTransport"),
+    "other": ("agent.providers.other_api", "OtherTransport"),
 }
 
 
@@ -68,6 +70,8 @@ def _sdk_name(provider: str) -> str:
         "openai": "openai",
         "gemini": "google-genai",
         "anthropic": "anthropic",
+        "vercel": "openai",
+        "other": "openai",
     }.get(provider, provider)
 
 

@@ -8,6 +8,9 @@ harder to read.
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
+from typing import Any
+from urllib.parse import urlsplit
 
 from rich.console import Console
 from rich.table import Table
@@ -15,17 +18,25 @@ from rich.table import Table
 from .auth import (
     PROVIDERS,
     AuthError,
+    Provider,
+    clean_address,
     clean_key,
     credential_status,
     default_provider,
     delete_key,
+    detect_provider,
     get_provider,
+    known_service,
     mask,
+    preferred_model,
     resolve_key,
     set_default_provider,
+    set_other_service,
+    set_preferred_model,
     store_key,
 )
-from .prompts import Choice, ask_secret, choose, interactive
+from .models import list_models, rank_models
+from .prompts import Choice, ask_secret, ask_text, choose, confirm, interactive
 from .providers import make_transport
 from .ui import BRAND, DETAIL, FAIL, MUTED, NOTE, OK, TOOL, WARN, glyph
 
@@ -34,7 +45,7 @@ KEY_CHECK_TIMEOUT = 15.0
 MAX_KEY_ATTEMPTS = 3
 
 
-def check_key(provider: str, api_key: str) -> bool | None:
+def check_key(provider: str, api_key: str, address: str | None = None) -> bool | None:
     """True if the provider accepts the key, False if it refuses it.
 
     None when there was no clear answer: offline, a server error, or a key
@@ -42,58 +53,131 @@ def check_key(provider: str, api_key: str) -> bool | None:
     because turning away a good key is worse than saving a doubtful one.
     """
     try:
-        make_transport(provider, api_key, timeout=KEY_CHECK_TIMEOUT).check_key()
+        make_transport(
+            provider, api_key, base_url=address, timeout=KEY_CHECK_TIMEOUT
+        ).check_key()
         return True
     except Exception as exc:  # noqa: BLE001 - every SDK raises its own types
         text = str(exc).lower()
         status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
         if "insufficient permissions" in text or "missing scopes" in text:
             return None  # a restricted OpenAI key: real, just not allowed to list
-        # Gemini reports a bad key as a 400, not a 401.
-        if status == 401 or (status == 400 and "api key not valid" in text):
+        # Gemini and xAI report a bad key as a 400, not a 401.
+        if status == 401 or (
+            status == 400 and ("api key not valid" in text or "incorrect api key" in text)
+        ):
             return False
         return None
+
+
+def choose_model(console: Console, client: Any, spec: Provider, current: str) -> str | None:
+    """Pick from what this provider actually serves. None if cancelled.
+
+    Typing a model id blind is how you find out about a 404 three seconds into
+    a run; the list comes from the provider, so anything on it works.
+    """
+    console.print(
+        f"[{MUTED}]asking {spec.label} which models it offers{glyph('ellipsis')}[/{MUTED}]"
+    )
+    available, error = list_models(client, spec.name)
+    if not available:  # a service this file knows no models for
+        console.print(f"[{WARN}]it did not give a list of models[/{WARN}]")
+        return ask_text("Type the model name") or None
+    if error:
+        console.print(
+            f"[{WARN}]could not reach the model list[/{WARN}] "
+            f"[{MUTED}]{glyph('dash')} showing known-good ids[/{MUTED}]"
+        )
+    return choose(
+        console,
+        f"{spec.label} model",
+        [
+            Choice(name, name, "default" if name == spec.default_model else "")
+            for name in rank_models(available, spec.default_model)
+        ],
+        selected=current,
+    )
+
+
+def _ask_whose_key(console: Console) -> str | None:
+    """The key's format does not say, so the user has to."""
+    provider = choose(
+        console,
+        "Which provider is this key for?",
+        [
+            Choice(spec.name, spec.label, spec.signup_url or "you give its web address")
+            for spec in PROVIDERS.values()
+        ],
+    )
+    if provider is None:
+        # Also the path a piped run takes: there is nobody to ask, so say what
+        # would have answered the question.
+        console.print(
+            f"[{MUTED}]nothing saved {glyph('dash')} or name one: "
+            f"dietcode login {'|'.join(PROVIDERS)}[/{MUTED}]"
+        )
+    return provider
+
+
+def _ask_address(console: Console, api_key: str) -> str | None:
+    """Where to send a key for a service dietcode has no entry for."""
+    known = known_service(api_key)
+    if known:
+        return known[1]
+    console.print(
+        f"[{MUTED}]Its API address is in its docs, often called the base URL "
+        f"or OpenAI-compatible endpoint.[/{MUTED}]"
+    )
+    address = clean_address(ask_text("API address, e.g. https://api.deepseek.com/v1"))
+    if address is None:
+        console.print(f"[{WARN}]no usable address, nothing saved[/{WARN}]")
+    return address
 
 
 def login(
     console: Console, provider: str | None, api_key: str | None, check: bool = True
 ) -> int:
-    """Save an API key for a provider, once the provider has accepted it."""
-    if provider is None:
-        provider = choose(
-            console,
-            "Which provider?",
-            [
-                Choice(spec.name, spec.label, f"free tier {glyph('dot')} {spec.signup_url}"
-                       if spec.name in ("groq", "gemini") else spec.signup_url)
-                for spec in PROVIDERS.values()
-            ],
-        )
-        if provider is None:
-            # Also the path a piped run takes: there is nobody to ask, so say
-            # which flag would have answered the question.
-            console.print(
-                f"[{MUTED}]cancelled[/{MUTED}] "
-                f"[{MUTED}]{glyph('dash')} or name one: "
-                f"dietcode login --provider {'|'.join(PROVIDERS)}[/{MUTED}]"
-            )
-            return 130
+    """Save an API key, once its provider has accepted it, and pick a model.
 
-    try:
-        spec = get_provider(provider)
-    except AuthError as exc:
-        console.print(f"[{FAIL}] {exc} [/{FAIL}]")
-        return 2
+    With no provider named, the key itself usually says whose it is.
+    """
+    named = provider
+    if named is not None:
+        try:
+            get_provider(named)
+        except AuthError as exc:
+            console.print(f"[{FAIL}] {exc} [/{FAIL}]")
+            return 2
 
     # Only a typed key can be typed again; a flag or a pipe gets one try.
     attempts = MAX_KEY_ATTEMPTS if check and not api_key and interactive() else 1
 
     if not api_key:
-        console.print(
-            f"[{MUTED}]Get a key at {spec.signup_url} "
-            f"{glyph('dot')} input is hidden[/{MUTED}]"
-        )
-        api_key = ask_secret(f"{spec.label} API key")
+        if named == "other":
+            api_key = ask_secret("API key (hidden as you paste)")
+        elif named:
+            console.print(
+                f"[{MUTED}]Get a key at {PROVIDERS[named].signup_url} "
+                f"{glyph('dot')} input is hidden[/{MUTED}]"
+            )
+            api_key = ask_secret(f"{PROVIDERS[named].label} API key")
+        else:
+            console.print(
+                f"[{MUTED}]Paste any AI provider's key and dietcode works out the "
+                f"rest. No key yet? Get one from:[/{MUTED}]"
+            )
+            for each in PROVIDERS.values():
+                if not each.signup_url:
+                    continue
+                free = " (free tier)" if each.name in ("groq", "gemini") else ""
+                console.print(
+                    f"  [{NOTE}]{each.label:<18}[/{NOTE}] [{MUTED}]{each.signup_url}{free}[/{MUTED}]"
+                )
+            console.print(
+                f"  [{NOTE}]{'Others too':<18}[/{NOTE}] "
+                f"[{MUTED}]OpenRouter, xAI, DeepSeek, Mistral, ...[/{MUTED}]"
+            )
+            api_key = ask_secret("API key (hidden as you paste)")
 
     accepted: bool | None = None
     while True:
@@ -102,8 +186,38 @@ def login(
             console.print(f"[{WARN}]no key entered, nothing saved[/{WARN}]")
             return 1
 
-        # A wrong-provider paste is a common slip; say so, but do not refuse
-        # on the prefix alone -- key formats change.
+        detected = detect_provider(api_key)
+        service = known_service(api_key)
+        theirs = service[0] if service else PROVIDERS[detected].label if detected else ""
+        if named is None:
+            provider = detected or _ask_whose_key(console)
+            if provider is None:
+                return 130
+            if detected:
+                console.print(f"[{MUTED}]recognised: {theirs} key[/{MUTED}]")
+        elif check and detected and detected != named:
+            # Checking it would hand one company's key to another, so ask first.
+            console.print(
+                f"[{WARN}]this looks like a key for {theirs}, "
+                f"not {PROVIDERS[named].label}[/{WARN}]"
+            )
+            if not interactive():
+                console.print(
+                    f"[{MUTED}]nothing saved {glyph('dash')} use: "
+                    f"dietcode login {detected}[/{MUTED}]"
+                )
+                return 1
+            if confirm(console, f"Save it as {theirs} instead?"):
+                provider = named = detected
+        spec = PROVIDERS[provider]
+        address: str | None = None
+        if provider == "other":
+            address = _ask_address(console, api_key)
+            if address is None:
+                return 1
+            spec = replace(spec, base_url=address, label=theirs or urlsplit(address).netloc)
+
+        # Say so, but do not refuse on the prefix alone -- key formats change.
         if spec.key_hint and not api_key.startswith(spec.key_hint):
             console.print(
                 f"[{WARN}]note: {spec.label} keys usually start with "
@@ -115,7 +229,8 @@ def login(
         console.print(
             f"[{MUTED}]checking the key with {spec.label}{glyph('ellipsis')}[/{MUTED}]"
         )
-        accepted = check_key(spec.name, api_key)
+        # Only "other" has an address of its own to pass along.
+        accepted = check_key(spec.name, api_key, *([address] if address else []))
         if accepted is not False:
             break
 
@@ -132,7 +247,24 @@ def login(
                     f"save it with: dietcode login openai --no-check[/{MUTED}]"
                 )
             return 1
-        api_key = ask_secret(f"{spec.label} API key, try again")
+        api_key = ask_secret("API key, try again")
+
+    # Picked before anything is saved: a service with no default model cannot be
+    # used without one, so leaving here must leave nothing half set up.
+    moved = address is not None and address != get_provider("other").base_url
+    model = "" if moved else preferred_model(spec.name)
+    picked = None
+    if interactive() and check:
+        client = make_transport(
+            spec.name, api_key, base_url=address, timeout=KEY_CHECK_TIMEOUT
+        )
+        picked = choose_model(console, client, spec, model)
+    elif not model:
+        picked = ask_text("Type the model name")
+    model = picked or model
+    if not model:
+        console.print(f"[{WARN}]no model chosen, nothing saved[/{WARN}]")
+        return 1
 
     try:
         where = store_key(spec.name, api_key)
@@ -141,6 +273,10 @@ def login(
         return 2
 
     set_default_provider(spec.name)
+    if address:
+        set_other_service(address, model)
+    elif picked:
+        set_preferred_model(spec.name, model)
     console.print(
         f"[{OK}]{glyph('tick')}[/{OK}] saved {spec.label} key "
         f"[{MUTED}]({mask(api_key)}) to {where}[/{MUTED}]"
@@ -158,7 +294,9 @@ def login(
             f"[{WARN}]{source} is also set and will be used instead of this key"
             f"[/{WARN}]"
         )
-    console.print(f"[{MUTED}]default model: {spec.default_model}[/{MUTED}]")
+    console.print(
+        f"[{MUTED}]model: {model} {glyph('dot')} change it any time with /model[/{MUTED}]"
+    )
     return 0
 
 
@@ -285,7 +423,7 @@ def auth_status(console: Console) -> int:
     table.add_column("provider", style=NOTE)
     table.add_column("key", style=MUTED)
     table.add_column("source", style=MUTED)
-    table.add_column("default model", style=DETAIL)
+    table.add_column("model", style=DETAIL)
 
     current = default_provider()
     any_key = False
@@ -296,7 +434,7 @@ def auth_status(console: Console) -> int:
             f"{spec.name}{marker}",
             masked or f"[{MUTED}]—[/{MUTED}]",
             source,
-            spec.default_model,
+            preferred_model(spec.name),
         )
 
     console.print(table)

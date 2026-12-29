@@ -15,7 +15,14 @@ Benchmarked against Terminal-Bench.
 pipx install dietcode
 ```
 
-Needs **Python 3.11+**. Nothing else to install.
+No `pipx` yet? Install it, then open a new terminal:
+
+```bash
+python -m pip install --user pipx
+python -m pipx ensurepath
+```
+
+Needs **Python 3.11+**.
 
 `pipx` is recommended because it puts `dietcode` on your PATH and keeps its
 dependencies isolated. `pip install --user dietcode` works too, but on Windows
@@ -28,12 +35,18 @@ dietcode doctor         # checks Python, PATH and credentials
 Then log in once:
 
 ```bash
-dietcode login          # pick a provider, paste a key (input is hidden)
+dietcode login          # paste a key (input is hidden), pick a model
 dietcode auth           # check what is configured
 ```
 
-The key is checked with the provider before it is saved, which costs no tokens. For
-a key that belongs to another service used with `--base-url`, add `--no-check`.
+You do not need to say whose key it is: dietcode recognises it, and asks when it
+cannot tell. The key is checked with the provider before it is saved, which costs no
+tokens. Then you pick from the models that provider offers. Both are remembered, so
+next time `dietcode` is all you type, in any folder.
+
+To change them later, use `/login`, `/provider` and `/model` inside a session. For a
+key that belongs to another service used with `--base-url`, run
+`dietcode login openai --no-check`.
 
 The key goes into your **OS keychain** (Windows Credential Manager, macOS
 Keychain, Secret Service on Linux), falling back to a `0600` file at
@@ -45,10 +58,15 @@ Keychain, Secret Service on Linux), falling back to a `0600` file at
 | `gemini` | yes | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
 | `openai` | no | [platform.openai.com](https://platform.openai.com/api-keys) |
 | `anthropic` | no | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
+| `vercel` | see Vercel | [vercel.com/ai-gateway](https://vercel.com/ai-gateway): one key, models from many companies |
 
 Each runs on its own SDK, so nothing is squeezed through a compatibility
-layer. Any OpenAI-compatible endpoint also works via `--base-url` (Ollama,
-vLLM, OpenRouter).
+layer. (Vercel AI Gateway speaks the OpenAI protocol, so it uses that SDK.)
+
+Keys from other companies work too: OpenRouter and xAI keys are recognised, and for
+any other OpenAI-compatible service (DeepSeek, Mistral, Ollama, vLLM) choose *Another
+service* and give its address. One such service is remembered at a time. `--base-url`
+points a single run somewhere else.
 
 Now run it from anywhere:
 
@@ -140,7 +158,7 @@ interrupts a turn without quitting.
 | `/mode` | how much it may do before asking |
 | `/undo`, `/changes` | put back a file it changed; see what it touched |
 | `/sessions`, `/fork` | past conversations here; branch this one |
-| `/model`, `/provider` | switch either, mid-session |
+| `/model`, `/provider` | switch either, mid-session; remembered for next time |
 | `/cost`, `/files` | tokens spent, files in the working directory |
 | `/clear` | forget the conversation, keep the files |
 | `/login`, `/logout`, `/auth`, `/doctor` | credentials and setup |
@@ -198,12 +216,12 @@ own brief.
 | `--no-stream` | wait for each reply instead of showing it as it is generated |
 | `--subagents` | let the agent delegate self-contained work to sub-agents |
 | `--no-context` | ignore the project's `DIETCODE.md` / `AGENTS.md` / `CLAUDE.md` |
-| `--provider groq\|gemini\|openai\|anthropic` | which API to use (default: your saved login) |
+| `--provider groq\|gemini\|openai\|anthropic\|vercel\|other` | which API to use (default: your saved login) |
 | `--base-url URL` | any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter) |
 | `--max-tokens N` | hard spend ceiling per task |
 | `--context-budget N` | trim the oldest turns above this prompt size (default 48000) |
 | `--yes` | approve every action without asking (dangerous) |
-| `--model NAME` | override the provider's default |
+| `--model NAME` | use this model for this run only |
 | `--max-iterations N` | default 40; in a session it asks before going past it |
 | `--json` | print metrics as JSON |
 | `--quiet` | only print the final result |
