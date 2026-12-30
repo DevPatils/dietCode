@@ -343,6 +343,14 @@ None of that is containment. A shell command can leave the folder, `auto` asks
 rarely, and `--yes` turns the asking off entirely. Point it at work you are willing
 to review, and read the prompts.
 
+**Text the provider has already read costs less.** Each step sends the whole
+conversation again, and most providers charge far less for the part they have just
+seen (prompt caching). dietcode asks for it where it has to be asked for (Claude and
+Qwen), and keeps the start of the conversation unchanged so it applies everywhere
+else. The line after each task shows how much: `70,000 tokens (52,000 cached)`. It
+depends on the provider: some models have no caching, and a saved copy can expire
+within minutes.
+
 **Long sessions summarise themselves.** The footer shows how much room is left, going
 by what the provider counted. At about 20% left, old file contents and command output
 are shortened, and if that is not enough the older messages are replaced by a summary

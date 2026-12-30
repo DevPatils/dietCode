@@ -30,6 +30,7 @@ from .base import (
     normalize_tool_call,
     split_system,
 )
+from .caching import MARK, mark_messages
 
 # Required by the API. Generous enough for a long file write, which is the
 # biggest thing this agent generates in one turn.
@@ -157,6 +158,10 @@ class AnthropicTransport:
         converted_tools = self._tools(tools)
         if converted_tools:
             kwargs["tools"] = converted_tools
+            kwargs["messages"] = mark_messages(kwargs["messages"])
+            if system:
+                # Tools are read before the system prompt, so this saves both.
+                kwargs["system"] = [{"type": "text", "text": system, "cache_control": MARK}]
 
         if stream:
             return self._stream(kwargs, on_text)
@@ -240,7 +245,11 @@ def _from_message(message: Any) -> Completion:
     raw = getattr(message, "usage", None)
     usage = None
     if raw is not None:
-        prompt = getattr(raw, "input_tokens", 0) or 0
+        # input_tokens is only what the cache did not cover. Everything that reads
+        # prompt_tokens, the context meter above all, needs the whole request.
+        cached = getattr(raw, "cache_read_input_tokens", 0) or 0
+        saved = getattr(raw, "cache_creation_input_tokens", 0) or 0
+        prompt = (getattr(raw, "input_tokens", 0) or 0) + cached + saved
         completion = getattr(raw, "output_tokens", 0) or 0
         usage = Usage(
             prompt_tokens=prompt,
@@ -248,6 +257,8 @@ def _from_message(message: Any) -> Completion:
             # Anthropic reports the two separately and never their sum, but the
             # metrics table and every budget check read total_tokens.
             total_tokens=prompt + completion,
+            cached_tokens=cached,
+            cache_write_tokens=saved,
         )
     return Completion(content="".join(text_parts), tool_calls=calls, usage=usage)
 

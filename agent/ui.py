@@ -1049,12 +1049,17 @@ def input_rule(console: Console) -> None:
     console.print(f"[{BORDER}]{line * max(4, console.width - 1)}[/{BORDER}]")
 
 
+def cached_note(cached: int) -> str:
+    """How much of a token count the provider had already read, and charged less for."""
+    return f" ({cached:,} cached)" if cached else ""
+
+
 def turn_footer(console: Console, result: Any, elapsed: float) -> None:
     m = result.metrics()
     bits = [
         f"{m['steps']} steps",
         f"{m['tool_calls']} tools",
-        f"{m.get('total_tokens', 0):,} tokens",
+        f"{m.get('total_tokens', 0):,} tokens{cached_note(m.get('cached_tokens', 0))}",
         f"{elapsed:.1f}s",
     ]
     if m["tool_errors"]:

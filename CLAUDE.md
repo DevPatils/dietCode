@@ -289,6 +289,18 @@ These encode failures already hit; changing them will silently break runs.
 - **Every package under `agent/` must be listed in `pyproject.toml`.** `agent.providers`
   was missing and 0.7.0 crashed on import for everyone who installed it, while the suite
   passed, because tests import from the checkout. CI now installs the built wheel.
+- **Nothing already sent may change without a reason** (prompt caching). A provider
+  charges far less for the part of a request identical to the last one, up to the first
+  difference. So no clocks, ids or counters in the system prompt or tools, and
+  `shrink_tool_results` remembers what it shortened (`ContextMeter.shrunk`) and frees a
+  quarter of the budget at once: one more result per step lost the cache on nearly every
+  step. The benchmark has no meter and trims as before.
+- **How to ask for caching lives in `providers/caching.py`.** Claude and Qwen need marks;
+  the last *two* turns get one, because a reminder added to the newest result never
+  matches again. Requests with no tools are asked once, so they are not marked: saving
+  costs 25% extra on Claude. A service that refuses the fields is asked again without them.
+- **`prompt_tokens` is always the whole request, cached part included.** Anthropic's
+  `input_tokens` leaves it out, and the context meter would see the conversation vanish.
 - **Never send a key to a provider it may not belong to.** `detect_provider` only
   answers for prefixes that belong to one company; a bare `sk-` is used by several, so
   the user is asked. A key recognised as someone else's is not checked with the named

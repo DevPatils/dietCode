@@ -296,7 +296,12 @@ def _usage(raw: Any) -> Usage | None:
     prompt = getattr(raw, "prompt_token_count", 0) or 0
     completion = getattr(raw, "candidates_token_count", 0) or 0
     total = getattr(raw, "total_token_count", 0) or (prompt + completion)
-    return Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+    return Usage(
+        prompt_tokens=prompt,  # includes the cached part
+        completion_tokens=completion,
+        total_tokens=total,
+        cached_tokens=getattr(raw, "cached_content_token_count", 0) or 0,
+    )
 
 
 def _encode_signature(signature: Any) -> str:

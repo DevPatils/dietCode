@@ -235,6 +235,9 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_calls: int = 0
+    # Parts of prompt_tokens: read from the provider's cache, and saved to it.
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
 
     def add(self, usage: Any) -> None:
         self.api_calls += 1
@@ -243,6 +246,8 @@ class Usage:
         self.prompt_tokens += getattr(usage, "prompt_tokens", 0) or 0
         self.completion_tokens += getattr(usage, "completion_tokens", 0) or 0
         self.total_tokens += getattr(usage, "total_tokens", 0) or 0
+        self.cached_tokens += getattr(usage, "cached_tokens", 0) or 0
+        self.cache_write_tokens += getattr(usage, "cache_write_tokens", 0) or 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -250,6 +255,8 @@ class Usage:
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "api_calls": self.api_calls,
+            "cached_tokens": self.cached_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
         }
 
 
@@ -455,6 +462,7 @@ _SHRINKABLE = frozenset({"read_file", "find_files", "search", "run_shell"})
 MIN_SHRINK_CHARS = 600
 KEEP_RECENT_RESULTS = 4
 SHELL_TAIL_CHARS = 300
+SHRINK_AHEAD = 4  # free a quarter of the budget at a time, not one result per step
 
 # Room for the agent's own progress notes once the calls that made them are gone,
 # and how many turns may pass without one before it is reminded.
@@ -483,7 +491,9 @@ def _shrunk_result(name: str, arguments: str, content: str) -> str:
 
 
 def shrink_tool_results(
-    messages: Sequence[dict[str, Any]], budget: int
+    messages: Sequence[dict[str, Any]],
+    budget: int,
+    already: set[tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Shorten old tool results, oldest first, until the transcript fits.
 
@@ -491,10 +501,15 @@ def shrink_tool_results(
     least valuable part of it. Shortening them keeps the record of *what was
     done*, which dropping whole turns loses. Returns copies; the caller's
     messages are the permanent transcript.
+
+    `already` holds the results shortened so far, and is added to. They stay short,
+    and when more has to go a good piece goes at once. Shortening one more result
+    each step changed the conversation near its start every time, and a provider's
+    cache only covers what comes before the first change.
     """
     out = list(messages)
     excess = estimate_tokens(out) - budget
-    if excess <= 0:
+    if excess <= 0 and not already:
         return out
 
     results = [i for i, m in enumerate(out) if m.get("role") == "tool"]
@@ -508,7 +523,14 @@ def shrink_tool_results(
     # Ids are only unique within a turn when the loop had to synthesize them,
     # so match each result to the nearest call before it, not across the lot.
     calls: dict[str, tuple[str, str]] = {}
-    for i, message in enumerate(out):
+    waiting: list[tuple[int, str, tuple[str, int]]] = []
+
+    def shorten(i: int, short: str) -> int:
+        saved = len(out[i]["content"]) // 4 - len(short) // 4
+        out[i] = {**out[i], "content": short}
+        return saved
+
+    for i, message in enumerate(messages):
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
             calls[call.get("id") or ""] = (
@@ -524,10 +546,20 @@ def shrink_tool_results(
         short = _shrunk_result(name, arguments, content)
         if len(short) >= len(content):
             continue
-        out[i] = {**message, "content": short}
-        excess -= len(content) // 4 - len(short) // 4
+        key = (message.get("tool_call_id") or "", hash(content))
+        if already and key in already:
+            excess -= shorten(i, short)
+        else:
+            waiting.append((i, short, key))
+
+    if excess > 0 and already is not None:
+        excess += budget // SHRINK_AHEAD
+    for i, short, key in waiting:
         if excess <= 0:
             break
+        excess -= shorten(i, short)
+        if already is not None:
+            already.add(key)
     return out
 
 
@@ -674,6 +706,7 @@ class ContextMeter:
 
     sent: int = 0  # our estimate of the last request
     actual: int = 0  # what the provider said it was
+    shrunk: set[tuple[str, int]] = field(default_factory=set)  # see shrink_tool_results
 
     def learn(self, estimate: int, usage: Any) -> None:
         actual = getattr(usage, "prompt_tokens", 0) or 0
@@ -867,7 +900,7 @@ def context_in_use(
 ) -> int:
     """Tokens the next request will carry, for showing to the user."""
     room = int(meter.allowance(budget) * COMPACT_AT)
-    view = shrink_tool_results(compacted_view(messages), room)
+    view = shrink_tool_results(compacted_view(messages), room, set(meter.shrunk))
     return meter.used(estimate_tokens(view))
 
 
@@ -1313,7 +1346,8 @@ def agent_loop(
                 # that is not enough.
                 if (
                     can_summarise
-                    and estimate_tokens(shrink_tool_results(view, threshold)) > threshold
+                    and estimate_tokens(shrink_tool_results(view, threshold, meter.shrunk))
+                    > threshold
                 ):
                     before = meter.used(estimate_tokens(view))
                     emit("compacting")
@@ -1334,7 +1368,7 @@ def agent_loop(
                             emit("compacted", before=before, after=after)
             full = estimate_tokens(view)
             if meter is not None:
-                view = shrink_tool_results(view, threshold)
+                view = shrink_tool_results(view, threshold, meter.shrunk)
             sent, dropped = trim_messages(view, limit)
             if full > threshold and any(
                 (t.get("function") or {}).get("name") == "update_progress" for t in tools

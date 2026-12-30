@@ -44,6 +44,9 @@ class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    # Both are part of prompt_tokens, not on top of it.
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @runtime_checkable

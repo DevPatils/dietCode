@@ -7,11 +7,13 @@ the whole integration.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import _openai_shape as shape
 from .base import Completion, TransportError
+from .caching import mark_messages, needs_marks, takes_key
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
@@ -38,6 +40,37 @@ class OpenAITransport:
             max_retries=0,
         )
         self._include_usage = True
+        # Random, so it says nothing about the user; the same for the whole session,
+        # so its requests reach the machine that already holds the conversation.
+        self._session = uuid.uuid4().hex
+        self._ask_for_caching = True
+
+    def _with_caching(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The same request, asking for caching in the way this service takes it."""
+        if needs_marks(kwargs["model"]):
+            kwargs = {**kwargs, "messages": mark_messages(kwargs["messages"])}
+        if takes_key(self._client.base_url.host):
+            kwargs = {**kwargs, "extra_body": {"prompt_cache_key": self._session}}
+        return kwargs
+
+    def _create(self, kwargs: dict[str, Any]) -> Any:
+        """Send it, without the caching fields if the service will not have them."""
+        send = self._client.chat.completions.create
+        asking = self._with_caching(kwargs) if self._ask_for_caching and "tools" in kwargs else kwargs
+        if asking == kwargs:
+            return send(**kwargs)
+        try:
+            return send(**asking)
+        except Exception as exc:  # noqa: BLE001 - classified by the caller
+            if getattr(exc, "status_code", None) not in (400, 422) or (
+                shape.failed_generation_text(exc) or "stream_options" in str(exc).lower()
+            ):
+                raise
+            # Paying full price beats losing the turn. If that was not the reason,
+            # this fails the same way and the caller sees why.
+            raw = send(**kwargs)
+            self._ask_for_caching = False
+            return raw
 
     def complete(
         self,
@@ -52,7 +85,7 @@ class OpenAITransport:
             model, shape.clean_messages(messages), tools, stream, self._include_usage
         )
         try:
-            raw = self._client.chat.completions.create(**kwargs)
+            raw = self._create(kwargs)
         except Exception as exc:  # noqa: BLE001 - classified by the caller
             # Not every OpenAI-compatible server knows stream_options. Losing
             # the token count beats losing the turn.
@@ -61,7 +94,7 @@ class OpenAITransport:
                 kwargs = shape.build_kwargs(
                     model, shape.clean_messages(messages), tools, stream, False
                 )
-                raw = self._client.chat.completions.create(**kwargs)
+                raw = self._create(kwargs)
             else:
                 rejected = shape.failed_generation_text(exc)
                 if rejected:

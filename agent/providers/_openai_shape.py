@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .base import Completion, Usage, normalize_tool_call
+from .caching import cache_counts
 
 
 def passthrough_fields(call: Any) -> dict[str, Any]:
@@ -45,7 +46,7 @@ def from_response(response: Any) -> Completion:
     return Completion(
         content=getattr(message, "content", None) or "",
         tool_calls=calls,
-        usage=getattr(response, "usage", None),
+        usage=usage_from(getattr(response, "usage", None)),
     )
 
 
@@ -106,7 +107,7 @@ def from_stream(raw: Any, on_text: Callable[[str], None] | None = None) -> Compl
         for index, slot in sorted(fragments.items())
         if slot["name"]
     ]
-    return Completion(content="".join(parts), tool_calls=calls, usage=usage)
+    return Completion(content="".join(parts), tool_calls=calls, usage=usage_from(usage))
 
 
 def failed_generation_text(exc: Exception) -> str:
@@ -135,10 +136,13 @@ def failed_generation_text(exc: Exception) -> str:
 def usage_from(raw: Any) -> Usage | None:
     if raw is None:
         return None
+    cached, saved = cache_counts(raw)
     return Usage(
         prompt_tokens=getattr(raw, "prompt_tokens", 0) or 0,
         completion_tokens=getattr(raw, "completion_tokens", 0) or 0,
         total_tokens=getattr(raw, "total_tokens", 0) or 0,
+        cached_tokens=cached,
+        cache_write_tokens=saved,
     )
 
 

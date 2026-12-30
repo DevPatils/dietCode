@@ -55,6 +55,7 @@ from .ui import (
     WARN,
     Renderer,
     banner,
+    cached_note,
     context_percent,
     glyph,
     input_rule,
@@ -217,6 +218,7 @@ class Session:
         # not necessarily --workdir.
         self.project = project
         self.total_tokens = 0
+        self.cached_tokens = 0
         self.total_steps = 0
         self.turns = 0
 
@@ -339,7 +341,7 @@ class Session:
         dot = glyph("dot")
         self.console.print(
             f"[{NOTE}]{self.turns} turns {dot} {self.total_steps} steps {dot} "
-            f"{self.total_tokens:,} tokens[/{NOTE}]\n"
+            f"{self.total_tokens:,} tokens{cached_note(self.cached_tokens)}[/{NOTE}]\n"
         )
 
     def _cmd_sandbox(self, _args: list[str]) -> None:
@@ -860,6 +862,7 @@ class Session:
 
         self.history = result.messages
         self.total_tokens += result.usage.get("total_tokens", 0)
+        self.cached_tokens += result.usage.get("cached_tokens", 0)
         if judge is not None:
             self.total_tokens += judge.take_tokens()
         self.total_steps += result.steps
