@@ -22,12 +22,16 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from .background import Background
 
 DEFAULT_TIMEOUT = 30
 DEFAULT_IMAGE = os.environ.get("SANDBOX_IMAGE", "python:3.11-slim")
@@ -105,6 +109,34 @@ printf '%s' "$2" | base64 -d > "$1"
 """
 
 
+# Background commands. $1=command $2=workdir $3=file prefix. setsid gives the command a
+# process group of its own, so stopping it reaches everything it started. The last line
+# of the inner script records how it ended.
+_BACKGROUND_WRAPPER = f"""
+{_RESTORE_CWD}
+command -v setsid >/dev/null 2>&1 || {{ echo "setsid is not available in this container" >&2; exit 23; }}
+export PYTHONUNBUFFERED=1
+setsid sh -c 'echo $$ > "$2.pid"; sh -c "$1"; echo $? > "$2.exit"' sh "$1" "$3" \\
+  > "$3.log" 2>&1 < /dev/null &
+"""
+
+# $1=file prefix. First line is "running" or an exit code; the rest is the output.
+_BACKGROUND_STATE = """
+if [ -f "$1.exit" ]; then cat "$1.exit"; else echo running; fi
+tail -c 20000 "$1.log" 2>/dev/null
+"""
+
+# No `--` before the group: dash, which is sh on Debian, takes it for a process id.
+_BACKGROUND_STOP = """
+[ -f "$1.exit" ] && exit 0
+pid=$(cat "$1.pid" 2>/dev/null) || exit 0
+kill -TERM "-$pid" 2>/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "-$pid" 2>/dev/null || break; sleep 0.2; done
+kill -KILL "-$pid" 2>/dev/null
+[ -f "$1.exit" ] || echo 143 > "$1.exit"
+"""
+
+
 class SandboxError(RuntimeError):
     """Anything the executor could not do. tools.py turns these into tool-result
     strings; they never reach the loop."""
@@ -168,6 +200,12 @@ class Executor(Protocol):
         self, pattern: str, root: str = ".", glob: str | None = None,
         limit: int = MAX_MATCHES,
     ) -> list[str]: ...
+    # Commands left running. Separate from run_shell, which waits for the end.
+    def start_background(self, command: str, port: int | None = None) -> str: ...
+    def background(self, id: str) -> Background: ...
+    def list_background(self) -> list[Background]: ...
+    def stop_background(self, id: str) -> None: ...
+    def port_open(self, port: int) -> bool: ...
     def close(self) -> None: ...
 
 
@@ -201,6 +239,10 @@ def _kill_tree(proc: subprocess.Popen) -> tuple[bytes | None, bytes | None]:
         return exc.stdout, exc.stderr  # something escaped; never wait on it
 
 
+def stop_process_tree(proc: subprocess.Popen) -> None:
+    _kill_tree(proc)
+
+
 class LocalExecutor:
     """Runs on the host. No isolation -- development and tests only."""
 
@@ -208,6 +250,7 @@ class LocalExecutor:
         self.workdir = Path(workdir or Path.cwd()).resolve()
         self.workdir.mkdir(parents=True, exist_ok=True)
         self._cwd = self.workdir
+        self._background: dict[str, Any] = {}
 
     def _resolve(self, path: str) -> Path:
         p = Path(path)
@@ -345,8 +388,61 @@ class LocalExecutor:
                         return hits
         return hits
 
+    def start_background(self, command: str, port: int | None = None) -> str:
+        from .background import LocalProcess
+
+        try:
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=str(self._cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                # Python holds back what it prints when nobody is watching.
+                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                start_new_session=os.name != "nt",
+                # Away from our console, or ctrl-c meant for the agent stops it too.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        except OSError as exc:
+            raise SandboxError(f"could not run command: {exc}") from None
+        id = f"bg{len(self._background) + 1}"
+        self._background[id] = (LocalProcess(id, command, proc), port)
+        return id
+
+    def background(self, id: str) -> Background:
+        from .background import no_such
+
+        if id not in self._background:
+            raise no_such(id)
+        process, port = self._background[id]
+        state = process.state()
+        state.port = port
+        return state
+
+    def list_background(self) -> list[Background]:
+        return [self.background(id) for id in self._background]
+
+    def stop_background(self, id: str) -> None:
+        self.background(id)
+        self._background[id][0].stop()
+
+    def port_open(self, port: int) -> bool:
+        # Both: "localhost" is only ::1 for some servers, Vite among them.
+        for address in ("127.0.0.1", "::1"):
+            try:
+                with socket.create_connection((address, port), timeout=0.5):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def close(self) -> None:
-        pass
+        for process, _port in self._background.values():
+            if process.state().running:
+                process.stop()
 
 
 class DockerExecutor:
@@ -382,6 +478,9 @@ class DockerExecutor:
             self._start()
         else:
             self._require_running()
+        self._background: dict[str, tuple[str, int | None]] = {}
+        # Of our own: another session may be using the same attached container.
+        self._background_files = f"/tmp/.agent_{uuid.uuid4().hex[:8]}_"
 
     @staticmethod
     def parse_mount(spec: str, default_target: str = "/workspace") -> tuple[str, str]:
@@ -529,6 +628,12 @@ class DockerExecutor:
         """Only tears down containers we created. An attached container belongs
         to the harness -- killing one mid-benchmark would fail the task."""
         if not self._owns_container:
+            # It carries on without us, so what we left running in it has to go.
+            for id in getattr(self, "_background", {}):
+                try:
+                    self.stop_background(id)
+                except SandboxError:
+                    pass
             return
         try:
             subprocess.run(
@@ -576,6 +681,45 @@ class DockerExecutor:
             stderr = (stderr + f"\n[timed out after {timeout}s]").strip()
         return ShellResult(
             stdout=stdout, stderr=stderr, exit_code=exit_code, timed_out=timed_out
+        )
+
+    def start_background(self, command: str, port: int | None = None) -> str:
+        id = f"bg{len(self._background) + 1}"
+        exit_code, _, stderr = self._raw_exec(
+            ["sh", "-c", _BACKGROUND_WRAPPER, "sh", command, self.workdir, self._background_files + id]
+        )
+        if exit_code != 0:
+            raise SandboxError(f"could not start it: {stderr.strip()}")
+        self._background[id] = (command, port)
+        return id
+
+    def background(self, id: str) -> Background:
+        from .background import Background, no_such
+
+        if id not in self._background:
+            raise no_such(id)
+        command, port = self._background[id]
+        _, stdout, _ = self._raw_exec(
+            ["sh", "-c", _BACKGROUND_STATE, "sh", self._background_files + id]
+        )
+        status, _, output = stdout.partition("\n")
+        running = status == "running"
+        code = int(status) if status.lstrip("-").isdigit() else None
+        return Background(id, command, running, None if running else code, output, port)
+
+    def list_background(self) -> list[Background]:
+        return [self.background(id) for id in self._background]
+
+    def stop_background(self, id: str) -> None:
+        self.background(id)
+        self._raw_exec(["sh", "-c", _BACKGROUND_STOP, "sh", self._background_files + id])
+
+    def port_open(self, port: int) -> bool:
+        # The kernel's own list: slim images have no curl, nc or ss.
+        _, stdout, _ = self._raw_exec(["sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"])
+        rows = (line.split() for line in stdout.splitlines())
+        return any(
+            len(row) > 3 and row[3] == "0A" and row[1].endswith(f":{port:04X}") for row in rows
         )
 
     def read_file(self, path: str) -> str:

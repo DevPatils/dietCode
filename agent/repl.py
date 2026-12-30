@@ -15,6 +15,7 @@ from typing import Any
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from .auth import (
     PROVIDERS,
@@ -39,6 +40,7 @@ from .loop import (
     make_client,
     summarise,
 )
+from .models import context_budget
 from .permissions import MODE_HELP, MODE_LABEL, Mode
 from .prompts import Choice, choose, confirm, interactive
 from .sandbox import SandboxError
@@ -59,6 +61,7 @@ from .ui import (
     context_percent,
     glyph,
     input_rule,
+    printable,
     sandbox_label,
     short_count,
     status_bar,
@@ -79,6 +82,7 @@ COMMANDS = {
     "/changes": "files this session has changed",
     "/compact": "summarise older messages to free up space, e.g. /compact keep the API decisions",
     "/clear": "forget the conversation (the sandbox and its files stay)",
+    "/servers": "what is running in the background; /servers stop ends it all",
     "/files": "list files in the working directory",
     "/cost": "tokens used so far this session",
     "/sandbox": "show the container and any mounted folders",
@@ -174,6 +178,7 @@ class Session:
         show_steps: bool = False,
         stream: bool = True,
         context_budget: int = DEFAULT_CONTEXT_BUDGET,
+        fixed_budget: bool = True,
         max_total_tokens: int | None = None,
         provider: str | None = None,
         extras: dict[str, Any] | None = None,
@@ -185,7 +190,9 @@ class Session:
         project: str | None = None,
         remember_model: bool = True,
     ):
-        self.context_budget = context_budget
+        self._budget = context_budget
+        # Set by the user, so switching model leaves it alone.
+        self.fixed_budget = fixed_budget
         # Off with --base-url: that model id means nothing to the provider.
         self.remember_model = remember_model
         self.max_total_tokens = max_total_tokens
@@ -221,6 +228,18 @@ class Session:
         self.cached_tokens = 0
         self.total_steps = 0
         self.turns = 0
+
+    @property
+    def context_budget(self) -> int:
+        return min(self._budget, self.meter.ceiling or self._budget)
+
+    def _size_for_model(self) -> None:
+        """A new model takes more or less than the last one."""
+        self.meter.ceiling = 0  # that was the last provider's plan
+        if not self.fixed_budget:
+            self._budget = context_budget(
+                self.client, self.provider, self.model, remember=self.remember_model
+            )
 
     def _status_bar(self) -> str:
         """The pinned line under the input: where, how isolated, what model."""
@@ -313,7 +332,7 @@ class Session:
 
     def _cmd_clear(self, _args: list[str]) -> None:
         self.history = None
-        self.meter = ContextMeter()
+        self.meter = ContextMeter(ceiling=self.meter.ceiling)
         if self.store is not None:
             # A new file: the old one counts how much of its conversation is saved,
             # so what came after a /clear was skipped until it had grown as long.
@@ -336,6 +355,37 @@ class Session:
         self.console.print(
             f"[{OUTPUT}]{result.stdout.strip() or '(empty)'}[/{OUTPUT}]\n"
         )
+
+    def _running(self) -> list[Any]:
+        try:
+            return [b for b in self.executor.list_background() if b.running]
+        except (AttributeError, SandboxError):
+            return []
+
+    def _show_running(self) -> None:
+        for b in self._running():
+            # In a container it can only be reached from inside.
+            where = f"  http://localhost:{b.port}" if b.port and self.local else ""
+            self.console.print(
+                Text.assemble(
+                    (f"{glyph('bullet')} still running  ", OK), (printable(b.command), OUTPUT),
+                    (where, TOOL), ("   /servers stop to end it", MUTED),
+                )
+            )
+
+    def _cmd_servers(self, args: list[str]) -> None:
+        running = self._running()
+        if not running:
+            self.console.print(f"[{MUTED}]nothing is running in the background[/{MUTED}]\n")
+            return
+        if args[:1] != ["stop"]:
+            self._show_running()
+            self.console.print()
+            return
+        for b in running:
+            self.executor.stop_background(b.id)
+            self.console.print(Text(f"stopped {printable(b.command)}", style=NOTE))
+        self.console.print()
 
     def _cmd_cost(self, _args: list[str]) -> None:
         dot = glyph("dot")
@@ -399,6 +449,7 @@ class Session:
                 if t.get("function", {}).get("name") not in TOOL_NAMES
             ]
             self.extras["tools"] = [*tools_for(self.provider), *extra]
+        self._size_for_model()
         return True
 
     def _cmd_login(self, args: list[str]) -> None:
@@ -488,6 +539,7 @@ class Session:
         self.model = model
         if self.remember_model:
             set_preferred_model(self.provider, model)
+        self._size_for_model()
         self.console.print(f"[{NOTE}]model set to {model}[/{NOTE}]\n")
 
     def _pick_model(self) -> None:
@@ -586,7 +638,7 @@ class Session:
             self._project_root(), meta, model=self.model, provider=self.provider
         )
         self.store, self.history = store, history
-        self.meter = ContextMeter(*(store.context or ()))
+        self.meter = ContextMeter(*(store.context or ()), ceiling=self.meter.ceiling)
         self.console.print(
             f"[{NOTE}]resumed {meta.session_id}[/{NOTE}] "
             f"[{MUTED}]{glyph('dash')} {len(history)} messages[/{MUTED}]"
@@ -769,6 +821,7 @@ class Session:
             "/compact": self._cmd_compact,
             "/clear": self._cmd_clear,
             "/files": self._cmd_files,
+            "/servers": self._cmd_servers,
             "/cost": self._cmd_cost,
             "/sandbox": self._cmd_sandbox,
         }
@@ -822,6 +875,11 @@ class Session:
         ):
             self.run_turn("I approve the plan. Carry it out now.")
 
+    def _progress(self, messages: list[dict[str, Any]]) -> None:
+        self.history = list(messages)
+        if self.store is not None:
+            self.store.record_turn(self.history)
+
     def _run_loop(self, task: str | None) -> str | None:
         """One agent_loop call, recorded. Returns its status, or None if interrupted."""
         started = time.monotonic()
@@ -844,17 +902,26 @@ class Session:
                 meter=self.meter,
                 history=self.history,
                 on_event=self.renderer.on_event,
+                on_progress=self._progress,
                 **extras,
             )
         except KeyboardInterrupt:
-            # The turn is discarded rather than half-kept: a transcript with
-            # tool calls that were never answered is rejected by the API on the
-            # next request.
+            # What was done stays, in the conversation as on the disk: the loop has
+            # handed over a version with every call answered.
             self.renderer.close()
-            # A reply typed during the discarded turn was about that turn.
+            # A reply typed during the stopped turn was about that turn.
             getattr(self.executor, "take_replies", list)()
+            self.turns += 1
+            if self.store is not None:
+                self.store.record_turn(
+                    self.history or [],
+                    status="interrupted",
+                    model=self.model,
+                    context=[self.meter.sent, self.meter.actual],
+                )
             self.console.print(
-                f"\n[{WARN}]interrupted {glyph('dash')} turn discarded[/{WARN}]\n"
+                f"\n[{WARN}]interrupted[/{WARN}] [{MUTED}]{glyph('dash')} "
+                f"what it did so far is kept; say `carry on` to continue[/{MUTED}]\n"
             )
             return None
         finally:
@@ -878,6 +945,7 @@ class Session:
                 context=[self.meter.sent, self.meter.actual],
             )
         turn_footer(self.console, result, time.monotonic() - started)
+        self._show_running()
         return result.status
 
     def run(self) -> int:

@@ -29,6 +29,7 @@ from .base import (
     json_schema_for,
     normalize_tool_call,
     split_system,
+    window_of,
 )
 from .caching import MARK, mark_messages
 
@@ -193,6 +194,9 @@ class AnthropicTransport:
             return [str(m.id) for m in self._client.models.list().data]
         except Exception:  # noqa: BLE001 - older keys cannot list models
             return list(KNOWN_MODELS)
+
+    def context_window(self, model: str) -> int | None:
+        return window_of(self._client.models.retrieve(model))
 
     def is_transient(self, exc: Exception) -> bool:
         status = getattr(exc, "status_code", None)

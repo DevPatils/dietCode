@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import _openai_shape as shape
-from .base import Completion, TransportError
+from .base import Completion, TransportError, window_from_list
 
 
 class GroqTransport:
@@ -77,6 +77,9 @@ class GroqTransport:
 
     def list_models(self) -> list[str]:
         return [str(m.id) for m in self._client.models.list().data]
+
+    def context_window(self, model: str) -> int | None:
+        return window_from_list(self._client, model)
 
     def is_transient(self, exc: Exception) -> bool:
         status = getattr(exc, "status_code", None)

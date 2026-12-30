@@ -132,7 +132,8 @@ any tool behaviour in the adapter defeats the entire design.
 and token usage. `.metrics()` is what feeds the README table.
 
 **Nine tools.** `read_file`, `write_file`, `edit_file`, `delete_file`, `find_files`, `search`,
-`run_shell`, `update_progress`, `task_complete`. `spawn_subagent` is a tenth, opt-in via `--subagents`.
+`run_shell`, `update_progress`, `task_complete`. `spawn_subagent` is opt-in via `--subagents`; the CLI also adds `remember` and the three
+background tools.
 
 - **`edit_file` never guesses.** A snippet matches exactly once or the call fails with
   a reason the model can act on, including a specific "the text is there but the
@@ -301,6 +302,21 @@ These encode failures already hit; changing them will silently break runs.
   costs 25% extra on Claude. A service that refuses the fields is asked again without them.
 - **`prompt_tokens` is always the whole request, cached part included.** Anthropic's
   `input_tokens` leaves it out, and the context meter would see the conversation vanish.
+- **`on_progress` is only called where the conversation can be carried on from**: every
+  call answered, and nothing in it changed afterwards. That is the top of a step, not the
+  end of a batch, because a deferred `task_complete` has its answer rewritten and a saved
+  line cannot be. Ctrl-C answers the open calls first. A kill cannot, so `load_messages`
+  does it, and `_written` counts what is in the file rather than what was loaded.
+- **The context limit is the CLI's, chosen per model** (`models.context_budget`).
+  `agent_loop`'s own default stays 48,000, which is what the benchmark uses. A limit the
+  user gave is never replaced. `ContextMeter.ceiling` is what a refusal taught us, and
+  wins over both.
+- **Background commands are not in `TOOLS`** (`agent/background.py`); the CLI adds them, so
+  the benchmark is unchanged. They start through the gate like `run_shell`. A port that is
+  already taken is an error, or another program answering would pass for ours. Stop the
+  whole group, and check that it is gone: in dash `kill -TERM -- -PID` fails, and stopping
+  one in a container reported success while it kept running.
+- **`curl` to this machine is read-only only with flags known to be** (`_asks_own_machine`).
 - **Never send a key to a provider it may not belong to.** `detect_provider` only
   answers for prefixes that belong to one company; a bare `sk-` is used by several, so
   the user is asked. A key recognised as someone else's is not checked with the named

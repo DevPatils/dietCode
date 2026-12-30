@@ -75,6 +75,10 @@ class Transport(Protocol):
         """Ids this provider will accept, best effort."""
         ...
 
+    def context_window(self, model: str) -> int | None:
+        """The most tokens this model takes, if the provider says. Costs nothing."""
+        ...
+
     def is_transient(self, exc: Exception) -> bool:
         """Whether retrying this failure could plausibly help."""
         ...
@@ -85,6 +89,28 @@ class Transport(Protocol):
 
 
 # -- helpers shared by every transport ---------------------------------------
+
+# What the services that say how much a model takes call it.
+_WINDOW_FIELDS = (
+    "context_window",  # Groq, Vercel
+    "context_length",  # OpenRouter
+    "max_context_length",  # Mistral
+    "max_model_len",  # vLLM
+    "max_input_tokens",  # Anthropic
+    "input_token_limit",  # Gemini
+)
+
+
+def window_of(model: Any) -> int | None:
+    for name in _WINDOW_FIELDS:
+        value = getattr(model, name, None)
+        if isinstance(value, int) and value > 0:
+            return value
+    return None
+
+
+def window_from_list(client: Any, model: str) -> int | None:
+    return next((window_of(m) for m in client.models.list().data if m.id == model), None)
 
 _counter = itertools.count(1)
 

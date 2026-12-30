@@ -158,7 +158,14 @@ dietcode
 
 One session keeps its conversation and its files. The agent remembers
 what it did on previous turns and the files it built are still there. Ctrl+C
-interrupts a turn without quitting.
+interrupts a turn without quitting, and what it had done so far is kept: say `carry on`
+to continue. The conversation is saved after every step, so if the window closes
+halfway, `dietcode --continue` picks it up again.
+
+**It can run your app.** A dev server is started in the background, and the agent
+waits until it answers, then opens a page to check that it works. It asks before starting
+one, like any command. In a session the server stays up for you to try; `/servers stop`
+or quitting ends it. A one-off `dietcode "task"` stops it when the task ends.
 
 | Command | |
 | --- | --- |
@@ -168,6 +175,7 @@ interrupts a turn without quitting.
 | `/sessions`, `/fork` | past conversations here; branch this one |
 | `/model`, `/provider` | switch either, mid-session; remembered for next time |
 | `/cost`, `/files` | tokens spent, files in the working directory |
+| `/servers` | what is running in the background; `/servers stop` ends it |
 | `/compact` | summarise older messages to free up space; `/compact keep the API decisions` says what matters |
 | `/clear` | forget the conversation, keep the files |
 | `/login`, `/logout`, `/auth`, `/doctor` | credentials and setup |
@@ -228,7 +236,7 @@ own brief.
 | `--provider groq\|gemini\|openai\|anthropic\|vercel\|other` | which API to use (default: your saved login) |
 | `--base-url URL` | any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter) |
 | `--max-tokens N` | hard spend ceiling per task |
-| `--context-budget N` | summarise older messages as the conversation nears this size (default 48000) |
+| `--context-budget N` | summarise older messages as the conversation nears this many tokens (default: chosen for the model) |
 | `--yes` | approve every action without asking (dangerous) |
 | `--model NAME` | use this model for this run only |
 | `--max-iterations N` | default 40; in a session it asks before going past it |
@@ -342,6 +350,13 @@ you can go back and read exactly which command did what.
 None of that is containment. A shell command can leave the folder, `auto` asks
 rarely, and `--yes` turns the asking off entirely. Point it at work you are willing
 to review, and read the prompts.
+
+**The limit follows the model.** dietcode asks the provider how much the model takes and
+keeps the conversation under 70% of that, and never over 150,000 tokens (100,000 for
+Claude Haiku 5.5, which costs more past that). Where the provider does not say, it is
+48,000. If your plan allows less per minute, as some free ones do, it learns that from
+the first refusal. These are sensible starting points, not measured best values;
+`--context-budget` sets your own.
 
 **Text the provider has already read costs less.** Each step sends the whole
 conversation again, and most providers charge far less for the part they have just

@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import _openai_shape as shape
-from .base import Completion, TransportError
+from .base import Completion, TransportError, window_from_list
 from .caching import mark_messages, needs_marks, takes_key
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -108,6 +108,9 @@ class OpenAITransport:
 
     def list_models(self) -> list[str]:
         return [str(m.id) for m in self._client.models.list().data]
+
+    def context_window(self, model: str) -> int | None:
+        return window_from_list(self._client, model)
 
     def is_transient(self, exc: Exception) -> bool:
         return _openai_transient(exc)

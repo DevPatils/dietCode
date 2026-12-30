@@ -484,9 +484,8 @@ def test_session_accumulates_usage(session):
     assert session.total_steps == 1
 
 
-def test_interrupted_turn_is_discarded(session):
-    """A half-finished transcript has unanswered tool calls and would be
-    rejected by the API on the next request."""
+def test_an_interrupted_turn_is_kept(session):
+    """It used to be thrown away, along with everything the agent had learnt in it."""
 
     class Interrupting:
         chat = completions = None
@@ -502,8 +501,10 @@ def test_interrupted_turn_is_discarded(session):
 
     session.run_turn("this gets interrupted")
 
-    assert session.history == [{"role": "user", "content": "earlier"}]
-    assert session.turns == 0
+    contents = [m["content"] for m in session.history[1:]]
+    assert contents[:2] == ["earlier", "this gets interrupted"]
+    assert session.history[-1]["role"] == "assistant", "the next request is not joined to it"
+    assert session.turns == 1
     assert "interrupted" in output(session.console)
 
 

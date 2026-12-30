@@ -29,6 +29,7 @@ from .base import (
     json_schema_for,
     normalize_tool_call,
     split_system,
+    window_of,
 )
 
 KNOWN_MODELS = (
@@ -230,6 +231,9 @@ class GeminiTransport:
             return [n for n in names if n]
         except Exception:  # noqa: BLE001 - a picker must always have options
             return list(KNOWN_MODELS)
+
+    def context_window(self, model: str) -> int | None:
+        return window_of(self._client.models.get(model=model))
 
     def is_transient(self, exc: Exception) -> bool:
         code = getattr(exc, "code", None) or getattr(exc, "status_code", None)

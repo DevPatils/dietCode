@@ -24,8 +24,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from .sandbox import DEFAULT_TIMEOUT, Executor, SandboxError, ShellResult
+
+if TYPE_CHECKING:
+    from .background import Background
 
 # Exit code shells use for "permission denied"; the model reads it as a normal
 # failed command rather than a crash.
@@ -304,6 +309,29 @@ def _arguments_read_only(program: str, args: list[str]) -> bool:
     return True
 
 
+_CURL_FLAGS = re.compile(r"-[sSiIfv]+|--(silent|show-error|include|head|fail|verbose)")
+
+
+def _asks_own_machine(args: list[str]) -> bool:
+    """Whether a curl only looks at a page served from this computer.
+
+    How the agent checks an app it has just started. Only flags known to send and save
+    nothing; the user's own ~/.curlrc is theirs.
+    """
+    urls = [a for a in args if not a.startswith("-")]
+    if len(urls) != 1 or not all(_CURL_FLAGS.fullmatch(a) for a in args if a.startswith("-")):
+        return False
+    # curl fills in {a,b} and [1-9] itself, and a \\ splits hosts differently.
+    if re.search(r"[{}\[\]\\@$%^]", urls[0]):
+        return False
+    url = urls[0] if "://" in urls[0] else f"http://{urls[0]}"
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and parts.hostname in ("localhost", "127.0.0.1")
+
+
 def _segment_is_read_only(segment: str) -> bool:
     try:
         parts = shlex.split(segment)
@@ -317,6 +345,8 @@ def _segment_is_read_only(segment: str) -> bool:
     program = Path(parts[0]).name
     if program == "git":
         return _git_reads_only(parts[1:])
+    if program in ("curl", "curl.exe"):
+        return _asks_own_machine(parts[1:])
     return program in _READ_ONLY_PROGRAMS and _arguments_read_only(program, parts[1:])
 
 
@@ -614,26 +644,48 @@ class PermissionGate:
 
     # -- Executor -----------------------------------------------------------
 
-    def run_shell(self, command: str, timeout: int = DEFAULT_TIMEOUT) -> ShellResult:
+    def _refused(self, command: str, note: str = "") -> str | None:
+        """Ask about a command. None to go ahead, or what to tell the model."""
         risk, why = classify(command)
         request = Request(
-            action="run", detail=command, risk=risk, root=str(self.root), why=why
+            action="run", detail=command, risk=risk, root=str(self.root), why=why + note
         )
-        if not self._permitted(request):
-            return ShellResult(
-                stdout="",
-                stderr=(
-                    "Plan mode: this was not run, because it can change things. "
-                    "Put it in the plan instead."
-                    if self.policy.read_only
-                    else request.refusal(
-                        "Denied by the user. Do not retry this command; either "
-                        "explain why it is needed or try a different approach."
-                    )
-                ),
-                exit_code=DENIED_EXIT_CODE,
+        if self._permitted(request):
+            return None
+        if self.policy.read_only:
+            return (
+                "Plan mode: this was not run, because it can change things. "
+                "Put it in the plan instead."
             )
+        return request.refusal(
+            "Denied by the user. Do not retry this command; either "
+            "explain why it is needed or try a different approach."
+        )
+
+    def run_shell(self, command: str, timeout: int = DEFAULT_TIMEOUT) -> ShellResult:
+        refused = self._refused(command)
+        if refused is not None:
+            return ShellResult(stdout="", stderr=refused, exit_code=DENIED_EXIT_CODE)
         return self._inner.run_shell(command, timeout=timeout)
+
+    def start_background(self, command: str, port: int | None = None) -> str:
+        refused = self._refused(command, "; keeps running in the background")
+        if refused is not None:
+            raise SandboxError(refused)
+        return self._inner.start_background(command, port)
+
+    # Not asked about: these only see and stop what was approved above.
+    def background(self, id: str) -> Background:
+        return self._inner.background(id)
+
+    def list_background(self) -> list[Background]:
+        return self._inner.list_background()
+
+    def stop_background(self, id: str) -> None:
+        self._inner.stop_background(id)
+
+    def port_open(self, port: int) -> bool:
+        return self._inner.port_open(port)
 
     def read_file(self, path: str) -> str:
         outside = self._outside_root(path)

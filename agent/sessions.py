@@ -31,6 +31,8 @@ from .auth import CONFIG_DIR
 # that does not recognise the version can say so instead of guessing.
 FORMAT_VERSION = 1
 
+CUT_SHORT = "[dietcode closed before this finished. It may have partly run: check first.]"
+
 
 def sessions_root() -> Path:
     """Resolved per call, not at import: tests point DIETCODE_HOME at a tmpdir,
@@ -130,7 +132,10 @@ class SessionStore:
             provider=provider or meta.provider,
         )
         messages = load_messages(meta.path)
-        store._written = len(messages)
+        # What is in the file, which is not all of `messages` when a call was left
+        # unanswered: those answers are new, and get written with the next turn.
+        store._written = len(_saved_messages(meta.path))
+        _end_last_line(meta.path)
         store._wrote_header = True
         for record in _read_records(meta.path):
             size = record.get("context")
@@ -144,16 +149,16 @@ class SessionStore:
 
     # -- writing ------------------------------------------------------------
 
-    def _append(self, record: dict[str, Any]) -> None:
-        """Never raises. A read-only disk must not take the session down --
+    def _append(self, *records: dict[str, Any]) -> None:
+        """In one write, so a call and its answers go together. Never raises. A read-only disk must not take the session down --
         losing the transcript is bad, losing the work in progress is worse."""
-        if not self.enabled:
+        if not self.enabled or not records:
             return
         try:
             path = self.path
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, default=str) + "\n")
+                handle.write("".join(json.dumps(r, default=str) + "\n" for r in records))
             _secure(path)
         except OSError:
             self.enabled = False
@@ -179,13 +184,15 @@ class SessionStore:
 
         Only the tail is written: the loop hands back the whole conversation
         every turn, and re-appending all of it would grow the file
-        quadratically in a long session.
+        quadratically in a long session. Called after every step as well as at the
+        end of a turn, so a crash or a closed window loses at most one step.
         """
         if not self.enabled:
             return
         self._header()
-        for message in messages[self._written :]:
-            self._append({"type": "message", "message": message})
+        self._append(
+            *({"type": "message", "message": m} for m in messages[self._written :])
+        )
         self._written = len(messages)
         if meta:
             self._append({"type": "turn", "at": time.time(), **meta})
@@ -213,8 +220,40 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _end_last_line(path: Path) -> None:
+    """Finish a line cut short, or the next message is glued to it and both are lost."""
+    try:
+        with path.open("rb+") as handle:
+            if handle.seek(0, os.SEEK_END) == 0:
+                return
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+    except OSError:
+        pass
+
+
 def load_messages(path: Path) -> list[dict[str, Any]]:
-    """The conversation, ready to hand back to the loop as history."""
+    """The conversation, ready to hand back to the loop as history.
+
+    Calls the session died in the middle of are answered here: the API rejects a
+    conversation that has one without an answer.
+    """
+    messages = _saved_messages(path)
+    last = next(
+        (i for i in reversed(range(len(messages))) if messages[i].get("role") != "tool"), None
+    )
+    if last is not None:
+        answered = {m.get("tool_call_id") for m in messages[last + 1 :]}
+        for call in messages[last].get("tool_calls") or []:
+            if call.get("id") not in answered:
+                messages.append(
+                    {"role": "tool", "tool_call_id": call.get("id"), "content": CUT_SHORT}
+                )
+    return messages
+
+
+def _saved_messages(path: Path) -> list[dict[str, Any]]:
     return [
         record["message"]
         for record in _read_records(path)

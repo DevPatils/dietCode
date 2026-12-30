@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.text import Text
 
 from . import __version__
 from .auth import (
@@ -32,10 +33,10 @@ from .auth import (
     preferred_model,
     resolve_key,
 )
+from .background import BACKGROUND_TOOLS, make_background_handlers
 from .commands import auth_status, doctor, login, logout
 from .judge import Judge
 from .loop import (
-    DEFAULT_CONTEXT_BUDGET,
     DEFAULT_MAX_ITERATIONS,
     SYSTEM_PROMPT,
     ContextMeter,
@@ -46,6 +47,7 @@ from .loop import (
     with_project_context,
 )
 from .memory import REMEMBER_TOOL, make_remember_handler, with_memory
+from .models import context_budget
 from .permissions import MODE_HELP, Mode, PermissionGate, Policy, deny_all
 from .prompts import Choice, choose
 from .repl import Session
@@ -128,9 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
     model.add_argument(
         "--context-budget",
         type=int,
-        default=DEFAULT_CONTEXT_BUDGET,
+        default=int(os.environ.get("AGENT_CONTEXT_BUDGET") or 0) or None,
         metavar="N",
-        help=f"summarise older messages as the conversation nears this size (default {DEFAULT_CONTEXT_BUDGET})",
+        help="summarise older messages as the conversation nears this many tokens "
+        "(default: chosen for the model)",
     )
 
     sandbox = parser.add_argument_group("where it runs")
@@ -474,7 +477,8 @@ def build_agent_extras(
             extras["system_prompt"] = with_project_context(SYSTEM_PROMPT, context, source)
             console.print(f"[dim]using project instructions from {source}[/dim]")
 
-    handlers: dict[str, Any] = {}
+    handlers: dict[str, Any] = make_background_handlers(executor)
+    extras["tools"] = [*extras["tools"], *BACKGROUND_TOOLS]
 
     if getattr(args, "notes", True):
         # The agent's own notes, kept apart from the user's instructions: it
@@ -530,15 +534,27 @@ def run_once(
             context_budget=args.context_budget,
             max_total_tokens=args.max_tokens,
             meter=meter,
+            on_progress=store.record_turn if store is not None else None,
             on_event=None if args.quiet else renderer.on_event,
             **extras,
         )
     except KeyboardInterrupt:
         renderer.close()
-        console.print("\n[yellow]interrupted[/yellow]")
+        kept = "; `dietcode --continue` picks it up from here" if store is not None else ""
+        console.print(f"\n[yellow]interrupted{kept}[/yellow]")
         return 130
     finally:
         renderer.close()
+
+    left = [b.command for b in executor.list_background() if b.running]
+    if left and not args.json and not args.quiet:
+        # Stopped on the way out: with nobody left to stop it, it would run for good.
+        console.print(
+            Text(
+                f"stopping {', '.join(left)}. To keep it up, run `dietcode` with no task.",
+                style="grey50",
+            )
+        )
 
     # A one-shot run is still a session -- otherwise `dietcode "do a thing"`
     # followed by `dietcode --continue` has nothing to continue from.
@@ -693,6 +709,14 @@ def main(argv: list[str] | None = None) -> int:
     install_signal_handlers(executor)
     atexit.register(executor.close)
 
+    provider = args.provider or default_provider()
+    # Only a limit the user asked for is kept when they switch model later.
+    asked_for = args.context_budget
+    if not asked_for:
+        args.context_budget = context_budget(
+            client, provider, model, remember=not args.base_url
+        )
+
     try:
         if args.task:
             return run_once(args, executor, client, model, console, renderer, store)
@@ -707,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
             show_steps=args.steps,
             stream=args.stream,
             context_budget=args.context_budget,
+            fixed_budget=bool(asked_for),
             max_total_tokens=args.max_tokens,
             provider=args.provider or default_provider(),
             extras=build_agent_extras(args, executor, client, model, console),

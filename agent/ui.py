@@ -128,6 +128,14 @@ def describe_tool_call(name: str, arguments: Any) -> tuple[str, str]:
         suffix = f"   (timeout {timeout}s)" if timeout not in (None, "", 30, "30") else ""
         return "shell", f"$ {command}{suffix}"
 
+    if name == "start_background":
+        port = f"   (port {args['port']})" if args.get("port") else ""
+        return "background", f"$ {args.get('command', '')}{port}"
+
+    if name in ("background_output", "stop_background"):
+        label = "output of" if name == "background_output" else "stop"
+        return label, str(args.get("id", "?"))
+
     if name == "write_file":
         content = args.get("content", "")
         content = content if isinstance(content, str) else str(content)
@@ -215,6 +223,9 @@ def _running_label(name: str, detail: str) -> str:
         "delete_file": "deleting",
         "find_files": "listing files",
         "search": "searching",
+        "start_background": "starting it, waiting for it to answer",
+        "background_output": "reading its output",
+        "stop_background": "stopping it",
         "spawn_subagent": "delegating to a subagent",
     }.get(name, f"running {name}")
 
@@ -278,6 +289,11 @@ def humanize_error(message: str, provider: str | None = None) -> tuple[str, str]
             f"retry in {retry.group(1)}" if retry else "too many requests just now"
         )
 
+    if "request too large" in low or "error code: 413" in low:
+        return (
+            "too big for your plan's limit per minute",
+            "use a model with a higher limit (/model), or /clear to start fresh",
+        )
     if "error code: 402" in low or "insufficient funds" in low:
         return "out of credit", "add credit with your provider, or switch with /provider"
     if "api key" in low or "authentication" in low or "401" in low:
@@ -519,6 +535,13 @@ class Renderer:
         self.console.print(
             f"[{WARN}]![/{WARN}] [{MUTED}]dropped {payload['dropped']} old messages to "
             f"stay within the context limit[/{MUTED}]"
+        )
+
+    def _on_plan_limit(self, payload: dict[str, Any]) -> None:
+        self._stop_status()
+        self.console.print(
+            f"  [{MUTED}]your plan allows {payload['allowed']:,} tokens a minute; keeping the "
+            f"conversation under {payload['budget']:,}[/{MUTED}]"
         )
 
     def _on_compacting(self, _payload: dict[str, Any]) -> None:

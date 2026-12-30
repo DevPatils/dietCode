@@ -66,7 +66,7 @@ MAX_COMPLETION_DEFERRALS = 2
 # Prompt tokens allowed before the oldest turns get dropped. Well under
 # llama-3.3-70b's 128k window: the ceiling that bites first is Groq's
 # tokens-per-minute limit, not the model's context.
-DEFAULT_CONTEXT_BUDGET = int(os.environ.get("AGENT_CONTEXT_BUDGET", "48000"))
+DEFAULT_CONTEXT_BUDGET = int(os.environ.get("AGENT_CONTEXT_BUDGET") or 48_000)
 
 SYSTEM_PROMPT = """You are a command-line coding agent. You complete the user's \
 task by calling tools.
@@ -707,6 +707,7 @@ class ContextMeter:
     sent: int = 0  # our estimate of the last request
     actual: int = 0  # what the provider said it was
     shrunk: set[tuple[str, int]] = field(default_factory=set)  # see shrink_tool_results
+    ceiling: int = 0  # the most the user's plan takes, once a refusal has said so
 
     def learn(self, estimate: int, usage: Any) -> None:
         actual = getattr(usage, "prompt_tokens", 0) or 0
@@ -739,6 +740,12 @@ class ContextMeter:
 SUMMARY_ROLE = "summary"
 SUMMARY_HEADING = "[The earlier part of this conversation was replaced by a summary"
 COMPACT_AT = 0.8
+
+INTERRUPTED_CALL = "[Stopped by the user. It may have partly run, or not at all: check first.]"
+INTERRUPTED_TURN = (
+    "[The user stopped me here, so this may be unfinished. I will carry on with it only "
+    "if they ask me to.]"
+)
 MIN_COMPACT_TOKENS = 1_000
 MAX_SUMMARY_CHARS = 8_000
 
@@ -1006,6 +1013,21 @@ def is_context_error(exc: Exception) -> bool:
     )
 
 
+def plan_limit(exc: Exception) -> int | None:
+    """Tokens a minute the plan allows, when one request alone asks for more.
+
+    Groq's free plan stops at 8,000 on some models, whatever the model itself takes.
+    Waiting does not help: the same request is too big every minute.
+    """
+    text = str(exc)
+    found = re.search(r"Limit:?\s*([\d,]+),\s*Requested:?\s*([\d,]+)", text, re.I)
+    if not found or not re.search(r"per min|TPM", text, re.I):
+        return None
+    limit, requested = (int(n.replace(",", "") or 0) for n in found.groups())
+    # "Used 7000, Requested 2000" is only a busy minute, and does clear.
+    return limit if requested > limit > 0 else None
+
+
 def is_quota_exhausted(exc: Exception) -> bool:
     """A daily cap, as opposed to a per-minute burst limit.
 
@@ -1223,6 +1245,9 @@ def _call_llm(
                 include_usage = False
                 continue
 
+            if plan_limit(exc):
+                raise  # too big for any minute, so waiting is no use
+
             # A daily cap will not clear during this run; fail immediately so
             # the caller sees the reason instead of a timeout.
             exhausted = (
@@ -1263,6 +1288,7 @@ def agent_loop(
     history: Sequence[dict[str, Any]] | None = None,
     extra_tool_handlers: dict[str, Callable[[dict[str, Any]], str]] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    on_progress: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> AgentResult:
     """Run the agent until it completes the task, stops, or runs out of steps.
 
@@ -1283,6 +1309,9 @@ def agent_loop(
     `meter` turns on summarising: near the budget, older messages are replaced by a
     summary instead of dropped, and sizes are judged by the provider's own counts.
     The benchmark leaves it off, so its scores stay comparable.
+
+    `on_progress` is given the whole conversation after every step, always at a point
+    where it can be carried on from. Ctrl-C calls it a last time, then is raised again.
 
     `extra_tool_handlers` is the hook the stretch-goal spawn_subagent tool plugs
     into -- it needs to recurse into agent_loop, which tools.py must not import.
@@ -1331,8 +1360,24 @@ def agent_loop(
             messages=messages,
         )
 
+    def saved() -> None:
+        if on_progress:
+            on_progress(messages)
+
+    def interrupted(unanswered: Sequence[dict[str, Any]] = ()) -> None:
+        # Every call needs an answer or the next request is rejected, and the model
+        # has to know that one of them may have half happened.
+        for call in unanswered:
+            messages.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": INTERRUPTED_CALL}
+            )
+        # Also keeps the abandoned request from being joined to the next one.
+        messages.append({"role": "assistant", "content": INTERRUPTED_TURN})
+        saved()
+
     for i in range(max_iterations):
         step = i + 1
+        saved()  # nothing before this point is changed again
         emit("step_start", step=step, max_steps=max_iterations)
 
         completion = None
@@ -1353,6 +1398,9 @@ def agent_loop(
                     emit("compacting")
                     try:
                         summary, spent = summarise(messages, client, model, limit)
+                    except KeyboardInterrupt:
+                        interrupted()
+                        raise
                     except Exception as exc:  # noqa: BLE001 - trimming still works
                         emit("compact_failed", message=str(exc))
                         can_summarise = False
@@ -1394,13 +1442,26 @@ def agent_loop(
                     ),
                 )
                 break
+            except KeyboardInterrupt:
+                interrupted()
+                raise
             except Exception as exc:  # noqa: BLE001
+                allowed = plan_limit(exc)
+                if context_attempt == 0 and allowed:
+                    # Tool descriptions count too, and our figure leaves them out.
+                    context_budget = max(1_000, allowed // 2)
+                    if meter is not None:
+                        meter.ceiling = context_budget
+                    emit("plan_limit", step=step, allowed=allowed, budget=context_budget)
+                    continue
                 # Our estimate is approximate, so the server can still say no.
                 # Shrink relative to what was actually sent, not to the budget:
                 # if the budget is far above the real size, halving it changes
                 # nothing and the retry sends the identical payload.
                 if context_attempt == 0 and is_context_error(exc):
                     context_budget = max(2_000, estimate_tokens(sent) // 2)
+                    if meter is not None:
+                        meter.ceiling = context_budget  # or every turn starts by failing
                     emit("context_trimmed", step=step, dropped=0, budget=context_budget)
                     continue
                 emit("error", message=str(exc))
@@ -1475,56 +1536,61 @@ def agent_loop(
         stuck_on = ""
         completion: tuple[dict[str, Any], str] | None = None
 
-        for call in calls:
-            name = call["function"]["name"]
-            arguments = call["function"]["arguments"]
-            total_tool_calls += 1
-            emit("tool_call", step=step, name=name, arguments=arguments)
+        try:
+            for call in calls:
+                name = call["function"]["name"]
+                arguments = call["function"]["arguments"]
+                total_tool_calls += 1
+                emit("tool_call", step=step, name=name, arguments=arguments)
 
-            if name == "task_complete":
-                args, err = parse_arguments(arguments)
-                summary = ""
-                if not err and args is not None:
-                    raw_summary = args.get("summary", "")
-                    summary = raw_summary if isinstance(raw_summary, str) else str(raw_summary)
-                # Do not return here. Models batch task_complete together with
-                # the work in a single turn, and returning mid-batch would skip
-                # every call after it and leave their tool_call ids unanswered
-                # in the transcript.
-                completion = (call, summary)
-                tool_messages.append(
-                    {"role": "tool", "tool_call_id": call["id"], "content": summary or "done"}
-                )
-                continue
+                if name == "task_complete":
+                    args, err = parse_arguments(arguments)
+                    summary = ""
+                    if not err and args is not None:
+                        raw_summary = args.get("summary", "")
+                        summary = raw_summary if isinstance(raw_summary, str) else str(raw_summary)
+                    # Do not return here. Models batch task_complete together with
+                    # the work in a single turn, and returning mid-batch would skip
+                    # every call after it and leave their tool_call ids unanswered
+                    # in the transcript.
+                    completion = (call, summary)
+                    tool_messages.append(
+                        {"role": "tool", "tool_call_id": call["id"], "content": summary or "done"}
+                    )
+                    continue
 
-            if name in handlers:
-                args, err = parse_arguments(arguments)
-                if err or args is None:
-                    output = f"Error: {err}"
+                if name in handlers:
+                    args, err = parse_arguments(arguments)
+                    if err or args is None:
+                        output = f"Error: {err}"
+                    else:
+                        try:
+                            output = handlers[name](args)
+                        except Exception as exc:  # noqa: BLE001
+                            output = f"Error: {type(exc).__name__}: {exc}"
                 else:
-                    try:
-                        output = handlers[name](args)
-                    except Exception as exc:  # noqa: BLE001
-                        output = f"Error: {type(exc).__name__}: {exc}"
-            else:
-                output = execute_tool(name, arguments, executor)
+                    output = execute_tool(name, arguments, executor)
 
-            if output.startswith("Error:"):
-                tool_errors += 1
-            emit("tool_result", step=step, name=name, output=output)
-            count = repeats.record(step, name, arguments, output)
-            if count >= STUCK_STOP_AT:
-                stuck_on = f"{name} {arguments}"[:200]
-            elif count >= STUCK_WARN_AT:
-                output += (
-                    f"\n\n[You have now made this exact call {count} times and got "
-                    f"this exact result each time. Repeating it will not help: try "
-                    f"something different.]"
+                if output.startswith("Error:"):
+                    tool_errors += 1
+                emit("tool_result", step=step, name=name, output=output)
+                count = repeats.record(step, name, arguments, output)
+                if count >= STUCK_STOP_AT:
+                    stuck_on = f"{name} {arguments}"[:200]
+                elif count >= STUCK_WARN_AT:
+                    output += (
+                        f"\n\n[You have now made this exact call {count} times and got "
+                        f"this exact result each time. Repeating it will not help: try "
+                        f"something different.]"
+                    )
+                    emit("repeat_warning", step=step, name=name, count=count)
+                tool_messages.append(
+                    {"role": "tool", "tool_call_id": call["id"], "content": output}
                 )
-                emit("repeat_warning", step=step, name=name, count=count)
-            tool_messages.append(
-                {"role": "tool", "tool_call_id": call["id"], "content": output}
-            )
+        except KeyboardInterrupt:
+            messages.extend(tool_messages)
+            interrupted(calls[len(tool_messages) :])
+            raise
 
         messages.extend(tool_messages)
 
@@ -1545,7 +1611,11 @@ def agent_loop(
                 # what decides whether the loop ends.
                 if verify_command and verifications < MAX_VERIFY_ATTEMPTS:
                     emit("verifying", step=step, command=verify_command)
-                    check = executor.run_shell(verify_command, timeout=verify_timeout)
+                    try:
+                        check = executor.run_shell(verify_command, timeout=verify_timeout)
+                    except KeyboardInterrupt:
+                        interrupted()
+                        raise
                     if check.exit_code != 0:
                         verifications += 1
                         last_summary = summary
