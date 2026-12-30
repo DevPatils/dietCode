@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -52,6 +53,38 @@ def test_local_missing_file_raises_sandbox_error(tmp_path):
 
 def test_local_shell_exit_code(tmp_path):
     assert LocalExecutor(tmp_path).run_shell("exit 7").exit_code == 7
+
+
+def test_a_time_limit_stops_the_program_not_just_its_shell(tmp_path):
+    # Only the shell was killed, and waiting for output then waited for the program.
+    code = "import time; time.sleep(6); open('survived', 'w')"
+    started = time.monotonic()
+    result = LocalExecutor(tmp_path).run_shell(f'python -c "{code}"', timeout=1)
+    assert result.timed_out
+    assert time.monotonic() - started < 5
+    time.sleep(6)
+    assert not (tmp_path / "survived").exists()
+
+
+def test_a_command_that_asks_a_question_does_not_wait_for_an_answer(tmp_path):
+    result = LocalExecutor(tmp_path).run_shell('python -c "input()"', timeout=20)
+    assert not result.timed_out
+    assert "EOFError" in result.stderr
+
+
+def test_ctrl_c_stops_the_command_too(tmp_path, monkeypatch):
+    real, calls = subprocess.Popen.communicate, []
+
+    def interrupted(self, *args, **kwargs):
+        calls.append(self)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        LocalExecutor(tmp_path).run_shell('python -c "import time; time.sleep(30)"', timeout=60)
+    assert calls[0].poll() is not None
 
 
 def test_local_shell_timeout(tmp_path):

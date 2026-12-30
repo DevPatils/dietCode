@@ -204,8 +204,10 @@ def _running_label(name: str, detail: str) -> str:
     """
     if name == "run_shell":
         command = detail.removeprefix("$ ").split("   (timeout")[0].strip()
-        first = command.split()[0] if command.split() else "command"
-        return f"running {first}"
+        # "running cd" says nothing about what is taking the time.
+        command = re.sub(r"^cd\s+(\"[^\"]*\"|\S+)\s*&&\s*", "", command)
+        command = printable(" ".join(command.split())) or "command"
+        return f"running {command if len(command) <= 50 else command[:47] + '...'}"
     return {
         "read_file": "reading",
         "write_file": "writing",
@@ -373,6 +375,14 @@ class Renderer:
         self._end_stream()
         self._stop_status()
 
+    @property
+    def busy(self) -> bool:
+        return self._status is not None
+
+    def resume(self) -> None:
+        """Put the spinner back after a question interrupted it."""
+        self._start_status(self._label)
+
     # -- events -------------------------------------------------------------
 
     def _end_stream(self) -> None:
@@ -485,7 +495,13 @@ class Renderer:
     def _on_complete(self, payload: dict[str, Any]) -> None:
         self._stop_status()
         summary = payload.get("summary") or "done"
-        self.console.print(f"\n[{OK}]{glyph('tick')}[/{OK}] [{NOTE}]{escape(summary)}[/{NOTE}]")
+        # The model writes these in markdown, tables included.
+        row = Table.grid(padding=(0, 1))
+        row.add_column()
+        row.add_column(ratio=1)
+        row.add_row(Text(glyph("tick"), style=OK), Markdown(printable(summary), style=NOTE))
+        self.console.print()
+        self.console.print(row)
 
     def _on_stopped(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -503,6 +519,27 @@ class Renderer:
         self.console.print(
             f"[{WARN}]![/{WARN}] [{MUTED}]dropped {payload['dropped']} old messages to "
             f"stay within the context limit[/{MUTED}]"
+        )
+
+    def _on_compacting(self, _payload: dict[str, Any]) -> None:
+        self._start_status("summarising the conversation to free up space")
+
+    def _on_compacted(self, payload: dict[str, Any]) -> None:
+        self._stop_status()
+        self.console.print(
+            f"[{NOTE}]compacted: {short_count(payload['before'])} {glyph('arrow')} "
+            f"{short_count(payload['after'])} tokens[/{NOTE}] "
+            f"[{MUTED}]older messages are now a summary[/{MUTED}]"
+        )
+
+    def _on_compact_failed(self, payload: dict[str, Any]) -> None:
+        self._stop_status()
+        self.console.print(
+            Text.assemble(
+                ("!", WARN), " ",
+                ("could not summarise, so old messages may be dropped instead: ", MUTED),
+                (printable(collapse(payload["message"], 1))[:160], MUTED),
+            )
         )
 
     def _on_budget_exhausted(self, payload: dict[str, Any]) -> None:
@@ -615,6 +652,13 @@ def context_percent(used: int, budget: int) -> int:
     return max(0, min(100, round((1 - used / budget) * 100)))
 
 
+def short_count(tokens: int) -> str:
+    """31204 -> 31k, 1240 -> 1.2k."""
+    if tokens < 1_000:
+        return str(tokens)
+    return f"{tokens / 1000:.1f}k" if tokens < 9_950 else f"{tokens / 1000:.0f}k"
+
+
 def status_bar(
     location: str,
     sandbox: str,
@@ -622,6 +666,7 @@ def status_bar(
     context_left: int,
     width: int = 80,
     hint: str = "",
+    context_detail: str = "",
 ) -> str:
     """The pinned line under the input: shortcuts on the left, state on the
     right. Raw ANSI because prompt_toolkit renders this, not rich."""
@@ -638,10 +683,18 @@ def status_bar(
     ctx_colour = green if context_left > 50 else orange if context_left > 20 else red
 
     help_text = "/help for commands"
-    right_plain = f"{location}  {_strip_ansi(sandbox)}  {model} ({context_left}%)"
+    # The bare percentage next to the model name was not understood, so the words
+    # go last: the hint gives way first, then the detail.
+    left = f"context left: {context_left}%"
+    state = f"{location}  {_strip_ansi(sandbox)}  {model}  "
+    if context_detail:
+        longer = f"{left} ({context_detail})"
+        if len(help_text) + len(state) + len(longer) + 4 <= width:
+            left = longer
+    right_plain = f"{state}{left}"
     right = (
         f"{dim}{location}{reset}  {sandbox}  "
-        f"{dim}{model}{reset} {ctx_colour}({context_left}%){reset}"
+        f"{dim}{model}{reset}  {ctx_colour}{left}{reset}"
     )
 
     if hint and len(help_text) + len(hint) + len(right_plain) + 9 <= width:
@@ -921,9 +974,16 @@ def make_approver(
     }
 
     def ask(request: Request) -> Decision:
+        busy = renderer is not None and renderer.busy
         if renderer is not None:
             renderer.close()  # stop the spinner before taking over the line
+        decision = put(request)
+        # Without this an approved command runs behind a blank, frozen screen.
+        if busy and decision is not Decision.NO:
+            renderer.resume()
+        return decision
 
+    def put(request: Request) -> Decision:
         verb = {"run": "run", "write": "write to", "read": "read", "delete": "delete"}[request.action]
         style = risk_style[request.risk]
         console.print()

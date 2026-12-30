@@ -30,10 +30,14 @@ from .commands import auth_status, choose_model, doctor, login, logout
 from .loop import (
     DEFAULT_CONTEXT_BUDGET,
     DEFAULT_MAX_ITERATIONS,
+    ContextMeter,
     agent_loop,
+    compacted_view,
+    context_in_use,
     ensure_project_context,
     estimate_tokens,
     make_client,
+    summarise,
 )
 from .permissions import MODE_HELP, MODE_LABEL, Mode
 from .prompts import Choice, choose, confirm, interactive
@@ -55,6 +59,7 @@ from .ui import (
     glyph,
     input_rule,
     sandbox_label,
+    short_count,
     status_bar,
     turn_footer,
 )
@@ -71,6 +76,7 @@ COMMANDS = {
     "/mode": "how much it may do before asking; shift+tab switches too",
     "/undo": "put back the last file the agent changed (/undo all for everything)",
     "/changes": "files this session has changed",
+    "/compact": "summarise older messages to free up space, e.g. /compact keep the API decisions",
     "/clear": "forget the conversation (the sandbox and its files stay)",
     "/files": "list files in the working directory",
     "/cost": "tokens used so far this session",
@@ -201,6 +207,8 @@ class Session:
         # a fresh one starts empty.
         self.history: list[dict[str, Any]] | None = history or None
         self.store = store
+        self.meter = ContextMeter(*((store.context if store else None) or ()))
+        self._used: tuple[Any, int] = (None, 0)
         self.scaffold_context = scaffold_context
         self.snapshots = snapshots
         # Passed in rather than derived, so /sessions and --resume key off
@@ -225,8 +233,8 @@ class Session:
             location = "..." + location[-31:]
 
         # Context left is the honest number here: it is what decides when old
-        # turns start getting dropped.
-        used = estimate_tokens(self.history) if self.history else 0
+        # turns get summarised.
+        used = self._context_used()
         return status_bar(
             location=location,
             sandbox=sandbox_label(
@@ -238,8 +246,21 @@ class Session:
             hint="shift+tab to switch mode" if self.policy is not None else "",
             model=self.model,
             context_left=context_percent(used, self.context_budget),
+            context_detail=(
+                f"{short_count(max(0, self.context_budget - used))} of "
+                f"{short_count(self.context_budget)}"
+            ),
             width=self.console.width,
         )
+
+    def _context_used(self) -> int:
+        if not self.history:
+            return 0
+        # Redrawn on every keypress, and this walks the whole conversation.
+        key = (id(self.history), len(self.history), self.meter.actual, self.context_budget)
+        if self._used[0] != key:
+            self._used = (key, context_in_use(self.history, self.meter, self.context_budget))
+        return self._used[1]
 
     # -- slash commands -----------------------------------------------------
 
@@ -255,8 +276,51 @@ class Session:
             f"files between turns.[/{MUTED}]\n"
         )
 
+    def _cmd_compact(self, args: list[str]) -> None:
+        """Summarise now, rather than when space runs out."""
+        history = self.history or []
+        before = self._context_used()
+        limit = self.meter.allowance(self.context_budget)
+        self.renderer.on_event("compacting", {})
+        try:
+            summary, spent = summarise(
+                history, self.client, self.model, limit, focus=" ".join(args)
+            )
+        except KeyboardInterrupt:
+            self.renderer.close()
+            self.console.print(f"\n[{WARN}]interrupted; nothing changed[/{WARN}]\n")
+            return
+        except Exception as exc:  # noqa: BLE001 - every SDK raises its own types
+            self.renderer.on_event("error", {"message": str(exc)})
+            self.console.print(f"[{MUTED}]nothing was compacted[/{MUTED}]\n")
+            return
+        finally:
+            self.renderer.close()
+        self.total_tokens += getattr(spent, "total_tokens", 0) or 0
+        if summary is None:
+            self.console.print(
+                f"[{MUTED}]nothing to compact: the conversation is already short[/{MUTED}]\n"
+            )
+            return
+        self.history = [*history, summary]
+        if self.store is not None:
+            self.store.record_turn(self.history)
+        after = self.meter.used(estimate_tokens(compacted_view(self.history)))
+        self.renderer.on_event("compacted", {"before": before, "after": after})
+        self.console.print()
+
     def _cmd_clear(self, _args: list[str]) -> None:
         self.history = None
+        self.meter = ContextMeter()
+        if self.store is not None:
+            # A new file: the old one counts how much of its conversation is saved,
+            # so what came after a /clear was skipped until it had grown as long.
+            self.store = SessionStore(
+                project=self.store.project,
+                model=self.model,
+                provider=self.provider,
+                enabled=self.store.enabled,
+            )
         self.console.print(
             f"[{NOTE}]conversation cleared; files and container kept[/{NOTE}]\n"
         )
@@ -520,6 +584,7 @@ class Session:
             self._project_root(), meta, model=self.model, provider=self.provider
         )
         self.store, self.history = store, history
+        self.meter = ContextMeter(*(store.context or ()))
         self.console.print(
             f"[{NOTE}]resumed {meta.session_id}[/{NOTE}] "
             f"[{MUTED}]{glyph('dash')} {len(history)} messages[/{MUTED}]"
@@ -699,6 +764,7 @@ class Session:
             "/mode": self._cmd_mode,
             "/undo": self._cmd_undo,
             "/changes": self._cmd_changes,
+            "/compact": self._cmd_compact,
             "/clear": self._cmd_clear,
             "/files": self._cmd_files,
             "/cost": self._cmd_cost,
@@ -773,6 +839,7 @@ class Session:
                 stream=self.stream,
                 context_budget=self.context_budget,
                 max_total_tokens=self.max_total_tokens,
+                meter=self.meter,
                 history=self.history,
                 on_event=self.renderer.on_event,
                 **extras,
@@ -805,6 +872,7 @@ class Session:
                 steps=result.steps,
                 tokens=result.usage.get("total_tokens", 0),
                 model=self.model,
+                context=[self.meter.sent, self.meter.actual],
             )
         turn_footer(self.console, result, time.monotonic() - started)
         return result.status

@@ -168,6 +168,7 @@ interrupts a turn without quitting.
 | `/sessions`, `/fork` | past conversations here; branch this one |
 | `/model`, `/provider` | switch either, mid-session; remembered for next time |
 | `/cost`, `/files` | tokens spent, files in the working directory |
+| `/compact` | summarise older messages to free up space; `/compact keep the API decisions` says what matters |
 | `/clear` | forget the conversation, keep the files |
 | `/login`, `/logout`, `/auth`, `/doctor` | credentials and setup |
 | `/exit` | quit (also Ctrl+D) |
@@ -227,7 +228,7 @@ own brief.
 | `--provider groq\|gemini\|openai\|anthropic\|vercel\|other` | which API to use (default: your saved login) |
 | `--base-url URL` | any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter) |
 | `--max-tokens N` | hard spend ceiling per task |
-| `--context-budget N` | trim the oldest turns above this prompt size (default 48000) |
+| `--context-budget N` | summarise older messages as the conversation nears this size (default 48000) |
 | `--yes` | approve every action without asking (dangerous) |
 | `--model NAME` | use this model for this run only |
 | `--max-iterations N` | default 40; in a session it asks before going past it |
@@ -342,7 +343,15 @@ None of that is containment. A shell command can leave the folder, `auto` asks
 rarely, and `--yes` turns the asking off entirely. Point it at work you are willing
 to review, and read the prompts.
 
-Long sessions trim their own history: above `--context-budget` tokens the oldest
+**Long sessions summarise themselves.** The footer shows how much room is left, going
+by what the provider counted. At about 20% left, old file contents and command output
+are shortened, and if that is not enough the older messages are replaced by a summary
+the model writes, which costs one extra request. The newest messages stay word for
+word, and so do your own requests, up to a limit. `/compact` does the same whenever
+you like. The full conversation stays on disk either way.
+
+If a summary cannot be made (and always in the benchmark), history is trimmed
+instead: above `--context-budget` tokens the oldest
 turns are dropped, always keeping tool calls and their results together (splitting
 a pair makes the API reject the whole request). Trimming applies to what is
 *sent*; the full transcript is still recorded.

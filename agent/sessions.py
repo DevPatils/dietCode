@@ -105,6 +105,9 @@ class SessionStore:
     def __post_init__(self) -> None:
         self._wrote_header = False
         self._written = 0
+        # (estimated, counted) tokens of the last request, so the footer is right
+        # from the moment a session is resumed.
+        self.context: tuple[int, int] | None = None
 
     @classmethod
     def resuming(
@@ -129,6 +132,10 @@ class SessionStore:
         messages = load_messages(meta.path)
         store._written = len(messages)
         store._wrote_header = True
+        for record in _read_records(meta.path):
+            size = record.get("context")
+            if isinstance(size, list) and len(size) == 2 and all(isinstance(n, int) for n in size):
+                store.context = (size[0], size[1])
         return store, messages
 
     @property

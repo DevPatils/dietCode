@@ -213,6 +213,17 @@ These encode failures already hit; changing them will silently break runs.
 - **Shrink before dropping, and only what can be fetched again** (`_SHRINKABLE`). A
   sub-agent's summary is the only copy of its work. A shortened shell result must not
   tell the model to re-run the command, which may not be safe to repeat.
+- **A summary is a message with a role of its own (`SUMMARY_ROLE`), and removes
+  nothing.** It says how many earlier messages it covers and `compacted_view` applies
+  it to what is sent. Appending keeps the JSONL append-only, so resume and fork need no
+  special case. It is never `role: user` in the transcript: the judge reads user
+  messages as what the user asked for, and the model writes the summary.
+- **Summarising is on only when `agent_loop` gets a `meter`.** The benchmark passes
+  none, so scores stay comparable. The meter scales our estimate by the provider's own
+  `prompt_tokens`: four characters a token was 1.7 times too low on a real session.
+- **`run_shell` on the host kills the whole process tree** (`_kill_tree`) and gives
+  commands no stdin. Killing only the shell waited on its children forever, and a
+  question nobody can see is a hang.
 - **Progress notes have no store.** `update_progress` returns "Noted." and does nothing
   else; the call in the transcript *is* the note, and `trim_messages` reads it back out
   when it drops the turn. That is why notes survive resume, and why a second copy kept

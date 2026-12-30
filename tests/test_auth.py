@@ -289,7 +289,7 @@ def first_run(monkeypatch):
     return cli
 
 
-def test_a_missing_key_offers_to_set_one_up(first_run, monkeypatch):
+def test_a_missing_key_goes_straight_to_login(first_run, monkeypatch):
     asked = {}
 
     def fake_login(_console, provider, _key):
@@ -297,7 +297,6 @@ def test_a_missing_key_offers_to_set_one_up(first_run, monkeypatch):
         auth.store_key("groq", "gsk_saved_by_the_prompt")
         return 0
 
-    monkeypatch.setattr(first_run, "confirm", lambda *_a, **_k: True)
     monkeypatch.setattr(first_run, "login", fake_login)
 
     with pytest.raises(SystemExit):  # got past auth, into executor setup
@@ -313,7 +312,6 @@ def test_the_offer_names_the_provider_that_was_asked_for(first_run, monkeypatch)
         auth.store_key("gemini", "AIza_x")
         return 0
 
-    monkeypatch.setattr(first_run, "confirm", lambda *_a, **_k: True)
     monkeypatch.setattr(first_run, "login", fake_login)
 
     with pytest.raises(SystemExit):
@@ -321,11 +319,8 @@ def test_the_offer_names_the_provider_that_was_asked_for(first_run, monkeypatch)
     assert asked["provider"] == "gemini"
 
 
-def test_declining_the_offer_exits_without_running(first_run, monkeypatch):
-    monkeypatch.setattr(first_run, "confirm", lambda *_a, **_k: False)
-    monkeypatch.setattr(
-        first_run, "login", lambda *_a: pytest.fail("must not log in after a no")
-    )
+def test_typing_no_key_exits_without_running(first_run, monkeypatch):
+    monkeypatch.setattr(first_run, "login", lambda *_a: 1)  # no key typed
     shown = []
     monkeypatch.setattr(first_run, "welcome", lambda _c: shown.append(1))
     assert first_run.main(["hello"]) == 2
@@ -333,14 +328,12 @@ def test_declining_the_offer_exits_without_running(first_run, monkeypatch):
 
 
 def test_a_failed_login_does_not_start_a_run(first_run, monkeypatch):
-    monkeypatch.setattr(first_run, "confirm", lambda *_a, **_k: True)
     monkeypatch.setattr(first_run, "login", lambda *_a: 1)
     assert first_run.main(["hello"]) == 2
 
 
 def test_a_login_that_saves_nothing_is_not_treated_as_success(first_run, monkeypatch):
     """login exits 0 for a provider other than the one this run needs."""
-    monkeypatch.setattr(first_run, "confirm", lambda *_a, **_k: True)
     monkeypatch.setattr(first_run, "login", lambda *_a: 0)
     assert first_run.main(["--provider", "groq", "hello"]) == 2
 
@@ -348,7 +341,7 @@ def test_a_login_that_saves_nothing_is_not_treated_as_success(first_run, monkeyp
 def test_a_piped_run_reports_the_error_instead_of_prompting(first_run, monkeypatch):
     """Nothing can answer a prompt in a script; hanging there would be worse."""
     monkeypatch.setattr(first_run.sys.stdin, "isatty", lambda: False, raising=False)
-    monkeypatch.setattr(first_run, "confirm", lambda *_a, **_k: pytest.fail("prompted"))
+    monkeypatch.setattr(first_run, "login", lambda *_a: pytest.fail("prompted"))
     assert first_run.main(["--provider", "groq", "hello"]) == 2
 
 

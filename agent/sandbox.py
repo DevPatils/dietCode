@@ -21,6 +21,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -174,6 +175,32 @@ def _decode(raw: bytes | None) -> str:
     return (raw or b"").decode("utf-8", errors="replace")
 
 
+def _kill_tree(proc: subprocess.Popen) -> tuple[bytes | None, bytes | None]:
+    """Stop a command and everything it started; return what it had printed.
+
+    Killing only the shell leaves the real program (node, python) alive and holding
+    the output pipes, so waiting for the output waits for the program: a dev server
+    past its time limit hung the whole session.
+    """
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass  # already gone
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        return proc.communicate(timeout=3)
+    except subprocess.TimeoutExpired as exc:
+        return exc.stdout, exc.stderr  # something escaped; never wait on it
+
+
 class LocalExecutor:
     """Runs on the host. No isolation -- development and tests only."""
 
@@ -188,25 +215,43 @@ class LocalExecutor:
 
     def run_shell(self, command: str, timeout: int = DEFAULT_TIMEOUT) -> ShellResult:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 shell=True,
                 cwd=str(self._cwd),
-                capture_output=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            return ShellResult(
-                stdout=_decode(exc.stdout),
-                stderr=_decode(exc.stderr) + f"\n[timed out after {timeout}s]",
-                exit_code=124,
-                timed_out=True,
+                # Output is captured, so a program asking a question asks it where
+                # nobody can see. With no input it gives up instead of waiting.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=os.name != "nt",  # so _kill_tree can reach it all
             )
         except OSError as exc:
             raise SandboxError(f"could not run command: {exc}") from None
+
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                # In short waits: Windows does not deliver ctrl-c during a long one.
+                wait = max(0.0, min(0.5, deadline - time.monotonic()))
+                try:
+                    stdout, stderr = proc.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        stdout, stderr = _kill_tree(proc)
+                        return ShellResult(
+                            stdout=_decode(stdout),
+                            stderr=_decode(stderr) + f"\n[timed out after {timeout}s]",
+                            exit_code=124,
+                            timed_out=True,
+                        )
+        except BaseException:  # ctrl-c: do not leave the command running
+            _kill_tree(proc)
+            raise
         return ShellResult(
-            stdout=_decode(proc.stdout),
-            stderr=_decode(proc.stderr),
+            stdout=_decode(stdout),
+            stderr=_decode(stderr),
             exit_code=proc.returncode,
         )
 

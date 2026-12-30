@@ -38,6 +38,7 @@ from .loop import (
     DEFAULT_CONTEXT_BUDGET,
     DEFAULT_MAX_ITERATIONS,
     SYSTEM_PROMPT,
+    ContextMeter,
     agent_loop,
     ensure_project_context,
     load_project_context,
@@ -46,7 +47,7 @@ from .loop import (
 )
 from .memory import REMEMBER_TOOL, make_remember_handler, with_memory
 from .permissions import MODE_HELP, Mode, PermissionGate, Policy, deny_all
-from .prompts import Choice, choose, confirm
+from .prompts import Choice, choose
 from .repl import Session
 from .sandbox import (
     DEFAULT_CPUS,
@@ -129,7 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_CONTEXT_BUDGET,
         metavar="N",
-        help=f"trim the oldest turns above this prompt size (default {DEFAULT_CONTEXT_BUDGET})",
+        help=f"summarise older messages as the conversation nears this size (default {DEFAULT_CONTEXT_BUDGET})",
     )
 
     sandbox = parser.add_argument_group("where it runs")
@@ -517,6 +518,7 @@ def run_once(
         judge.prepare(client, model, None, args.task)
     if getattr(getattr(executor, "policy", None), "read_only", False):
         extras.pop("verify_command", None)  # a plan changes nothing to verify
+    meter = ContextMeter()
     try:
         result = agent_loop(
             args.task,
@@ -527,6 +529,7 @@ def run_once(
             stream=args.stream and not args.quiet,
             context_budget=args.context_budget,
             max_total_tokens=args.max_tokens,
+            meter=meter,
             on_event=None if args.quiet else renderer.on_event,
             **extras,
         )
@@ -546,6 +549,7 @@ def run_once(
             steps=result.steps,
             tokens=result.usage.get("total_tokens", 0),
             model=model,
+            context=[meter.sent, meter.actual],
         )
 
     if args.json:
@@ -626,10 +630,10 @@ def main(argv: list[str] | None = None) -> int:
             console.print(f"[red]{exc}[/red]")
             return 2
         welcome(console)
-        # Only what is wrong: the question below is the way to fix it.
+        # Only what is wrong: the key box below is the way to fix it. No yes/no
+        # first: people pasted the key there, where it showed and counted as "no".
         console.print(f"\n[orange3]{str(exc).splitlines()[0]}[/orange3]")
-        if not confirm(console, "Set one up now?"):
-            return 2
+        console.print("[dim]press Enter with nothing typed to quit[/dim]")
         if login(console, args.provider, None) != 0:
             return 2
         try:

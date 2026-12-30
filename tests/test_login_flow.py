@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from rich.console import Console
 
-from agent import auth, commands
+from agent import auth, cli, commands
 from agent.cli import build_parser, resolve_model_config
 from agent.commands import login
 from agent.providers import TransportError, make_transport
@@ -213,6 +213,33 @@ def test_the_first_message_does_not_assume_a_provider():
         resolve_model_config(build_parser().parse_args([]))
     assert "any AI provider" in str(excinfo.value)
     assert "Gemini" not in str(excinfo.value) and "Groq" not in str(excinfo.value)
+
+
+def test_the_first_run_goes_straight_to_the_hidden_key_box(at_a_terminal, monkeypatch, tmp_path):
+    # A yes/no came first once; people pasted the key there, visible, and it meant "no".
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *_a, **_k: False)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(commands, "ask_secret", lambda *_a: "vck_mine")
+    started = []
+
+    def stop_here(**kwargs):
+        started.append(kwargs["api_key"])
+        raise RuntimeError("far enough")
+
+    monkeypatch.setattr(cli, "make_client", stop_here)
+    assert cli.main([]) == 2
+    assert at_a_terminal == [("vercel", "vck_mine")]
+    assert started == ["vck_mine"]
+
+
+def test_an_empty_key_on_the_first_run_just_quits(at_a_terminal, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *_a, **_k: False)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(commands, "ask_secret", lambda *_a: "")
+    assert cli.main([]) == 2
+    assert at_a_terminal == []
 
 
 # -- the model is picked once and remembered ---------------------------------

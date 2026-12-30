@@ -327,7 +327,7 @@ def test_status_bar_shows_location_sandbox_and_model():
     assert "~/proj" in bar
     assert "sandboxed" in bar
     assert "llama-3.3-70b" in bar
-    assert "(73%)" in bar
+    assert "context left: 73%" in bar
 
 
 def test_the_status_bar_reports_the_protection_not_an_alarm():
@@ -354,7 +354,7 @@ def test_status_bar_survives_a_narrow_terminal():
     bar = status_bar(
         "x" * 30, sandbox_label("c", [], local=False), "some-long-model-name", 5, width=20
     )
-    assert "(5%)" in bar  # no crash, no negative padding
+    assert "context left: 5%" in bar  # no crash, no negative padding
 
 
 # -- Session ----------------------------------------------------------------
@@ -590,7 +590,9 @@ def test_an_unrecognised_answer_denies(approver_factory):
 def test_the_spinner_names_the_program_being_run():
     from agent.ui import _running_label
 
-    assert _running_label("run_shell", "$ pytest -q") == "running pytest"
+    assert _running_label("run_shell", "$ pytest -q") == "running pytest -q"
+    assert _running_label("run_shell", '$ cd "my app" && npm ci') == "running npm ci"
+    assert len(_running_label("run_shell", "$ " + "x" * 200)) < 60
 
 
 def test_the_spinner_names_the_file_operation():
@@ -945,3 +947,20 @@ def test_a_project_with_no_sessions_says_so(session, tmp_path, monkeypatch):
     monkeypatch.setattr(session, "_project_root", lambda: str(tmp_path / "empty"))
     session.handle_command("/sessions")
     assert "no saved sessions" in output(session.console)
+
+
+@pytest.mark.parametrize("answer,running", [("", True), ("a", True), ("n", False)])
+def test_an_approved_command_shows_that_it_is_running(console, monkeypatch, answer, running):
+    from agent.permissions import Risk
+    from agent.ui import make_approver
+
+    monkeypatch.setattr("agent.ui._read_answer", lambda: answer)
+    renderer = Renderer(console)
+    command = "cd mytodo && npm install && npm test"
+    renderer.on_event("tool_call", {"name": "run_shell", "arguments": {"command": command}})
+    try:
+        make_approver(console, renderer)(request_for(Risk.MODIFIES, detail=command))
+        assert renderer.busy is running
+        assert "running npm install && npm test" in renderer._status_text()
+    finally:
+        renderer.close()
