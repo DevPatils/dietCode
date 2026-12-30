@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import socket
-import subprocess
 import sys
 import time
 
@@ -14,6 +13,7 @@ from agent.background import BACKGROUND_TOOLS, make_background_handlers
 from agent.permissions import Decision, Mode, PermissionGate, Policy, Risk, classify
 from agent.sandbox import DockerExecutor, LocalExecutor, SandboxError
 from agent.tools import TOOL_NAMES
+from tests.test_sandbox import requires_docker
 
 PYTHON = f'"{sys.executable}"'
 
@@ -180,14 +180,7 @@ def test_the_benchmarks_tools_are_unchanged():
     assert not {t["function"]["name"] for t in BACKGROUND_TOOLS} & set(TOOL_NAMES)
 
 
-def docker_available() -> bool:
-    try:
-        return subprocess.run(["docker", "info"], capture_output=True, timeout=20).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-@pytest.mark.skipif(not docker_available(), reason="docker is not running")
+@requires_docker
 def test_in_a_container():
     box = DockerExecutor()
     try:
