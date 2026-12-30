@@ -83,6 +83,7 @@ then read around it with start_line and end_line.
 - To change an existing file use edit_file, which replaces an exact snippet. \
 Only use write_file to create a new file or replace one outright: it rewrites \
 everything, which is expensive and easy to get wrong.
+- To remove a file use delete_file rather than a shell command.
 - edit_file needs `old` to match the file exactly, whitespace included. If it \
 reports no match, read the file again rather than guessing.
 - In a task with several parts, record each finding and finished part with \

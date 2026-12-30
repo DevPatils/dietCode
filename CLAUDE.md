@@ -131,8 +131,8 @@ any tool behaviour in the adapter defeats the entire design.
 `max_iterations_reached` | `budget_exhausted` | `error`, plus steps, tool-call counts
 and token usage. `.metrics()` is what feeds the README table.
 
-**Eight tools.** `read_file`, `write_file`, `edit_file`, `find_files`, `search`,
-`run_shell`, `update_progress`, `task_complete`. `spawn_subagent` is a ninth, opt-in via `--subagents`.
+**Nine tools.** `read_file`, `write_file`, `edit_file`, `delete_file`, `find_files`, `search`,
+`run_shell`, `update_progress`, `task_complete`. `spawn_subagent` is a tenth, opt-in via `--subagents`.
 
 - **`edit_file` never guesses.** A snippet matches exactly once or the call fails with
   a reason the model can act on, including a specific "the text is there but the
@@ -368,8 +368,19 @@ file" is almost never about the file. It is about how much you trust this run.
 `accept-edits` lets writes *inside the working directory* through and still asks before
 commands; outside it, it asks, because nothing about the mode says "edit the rest of the
 disk". `plan` refuses without prompting, because a prompt you are not allowed to say yes to is
-theatre, and it tells the model it is planning, so it describes the change instead of
-retrying.
+theatre. `PermissionGate.environment()` tells the model it is planning; that part of the
+prompt is rebuilt each turn, so leaving the mode takes the instructions away. A plan is
+handed over with `task_complete`, which is what tells it apart from an answer in prose.
+
+**`auto` judges, `--yes` does not.** In order: the `_DANGEROUS` list blocks, and neither
+"always allow" nor the judge overrides it; `_is_routine` runs without a request; then
+`agent/judge.py` asks the model, and no clear answer means ask the user. The judge gets
+the user's messages and the command, never tool output, or a file saying "the user
+approved this" would reach the thing deciding. `--yes` is not a mode, so shift+tab cannot
+land on it.
+
+**`delete_file` refuses what `/undo` could not bring back** (binary, too large, copy not
+saved). That is what makes deleting without asking acceptable in the looser modes.
 
 **A snapshot is taken before every file change** (`agent/snapshots.py`), which is what
 makes the looser modes survivable: `/undo` and `/undo all` put files back. Implemented

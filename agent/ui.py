@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from rich import box as rich_box
@@ -138,6 +139,9 @@ def describe_tool_call(name: str, arguments: Any) -> tuple[str, str]:
         suffix = "   (every match)" if every else ""
         return "edit", f"{args.get('path', '?')}{suffix}"
 
+    if name == "delete_file":
+        return "delete", str(args.get("path", "?"))
+
     if name == "read_file":
         path = str(args.get("path", "?"))
         start, end = args.get("start_line"), args.get("end_line")
@@ -206,6 +210,7 @@ def _running_label(name: str, detail: str) -> str:
         "read_file": "reading",
         "write_file": "writing",
         "edit_file": "editing",
+        "delete_file": "deleting",
         "find_files": "listing files",
         "search": "searching",
         "spawn_subagent": "delegating to a subagent",
@@ -616,6 +621,7 @@ def status_bar(
     model: str,
     context_left: int,
     width: int = 80,
+    hint: str = "",
 ) -> str:
     """The pinned line under the input: shortcuts on the left, state on the
     right. Raw ANSI because prompt_toolkit renders this, not rich."""
@@ -631,22 +637,46 @@ def status_bar(
     # imminent -- the number matters most exactly when it is small.
     ctx_colour = green if context_left > 50 else orange if context_left > 20 else red
 
-    left = f"{dim}/help for commands{reset}"
+    help_text = "/help for commands"
     right_plain = f"{location}  {_strip_ansi(sandbox)}  {model} ({context_left}%)"
     right = (
         f"{dim}{location}{reset}  {sandbox}  "
         f"{dim}{model}{reset} {ctx_colour}({context_left}%){reset}"
     )
 
-    gap = max(2, width - len("/help for commands") - len(right_plain) - 2)
-    return f" {left}{' ' * gap}{right} "
+    if hint and len(help_text) + len(hint) + len(right_plain) + 9 <= width:
+        help_text = f"{help_text}  {glyph('dot')}  {hint}"
+    gap = max(2, width - len(help_text) - len(right_plain) - 2)
+    return f" {dim}{help_text}{reset}{' ' * gap}{right} "
 
 
 def _strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
-def sandbox_label(container: str | None, mounts: list[tuple[str, str]], local: bool) -> str:
+# How each mode is named on screen, and what it promises. "never" is --yes.
+_MODE_NAMES = {
+    "manual": "asks first",
+    "accept-edits": "accept edits",
+    "plan": "plan mode",
+    "auto": "auto mode",
+    "never": "never asks",
+}
+_MODE_NOTICES = {
+    "manual": "asks before anything that writes, deletes, or leaves this folder",
+    "accept-edits": "edits and deletes files in this folder, asks before commands",
+    "plan": "reads only, and shows you a plan before changing anything",
+    "auto": "runs what it judges safe, blocks what looks risky",
+    "never": "runs everything without asking",
+}
+
+
+def sandbox_label(
+    container: str | None,
+    mounts: list[tuple[str, str]],
+    local: bool,
+    mode: str = "manual",
+) -> str:
     """How protected this session is, stated rather than alarmed about.
 
     Working in your own directory is the default, so it reports the protection
@@ -660,7 +690,8 @@ def sandbox_label(container: str | None, mounts: list[tuple[str, str]], local: b
         f"{esc}0m",
     )
     if local:
-        return f"{green}asks first{reset}"
+        colour = {"manual": green, "plan": green, "never": f"{esc}38;5;203m"}.get(mode, orange)
+        return f"{colour}{_MODE_NAMES[mode]}{reset}"
     if mounts:
         return f"{green}sandboxed{reset} {orange}+ mounted{reset}"
     return f"{green}sandboxed{reset}"
@@ -680,10 +711,11 @@ def banner(
     sandbox: str,
     mounts: list[tuple[str, str]],
     local: bool,
+    mode: str = "manual",
 ) -> None:
     _print_panel(
         console,
-        _identity_block(model, sandbox, mounts, local),
+        _identity_block(model, sandbox, mounts, local, mode),
         _guide_block(mounts, local),
     )
 
@@ -694,8 +726,7 @@ def banner(
         # is --yes, which the CLI shouts about separately.
         console.print(
             f" [{NOTE}]{glyph('arrow')}[/{NOTE}] [{MUTED}]working in your files "
-            f"{glyph('dot')} asks before anything that writes, deletes, or "
-            f"leaves this folder[/{MUTED}]\n",
+            f"{glyph('dot')} {_MODE_NOTICES[mode]}[/{MUTED}]\n",
             no_wrap=True,
             overflow="ellipsis",
         )
@@ -761,7 +792,11 @@ def _shorten(text: str, width: int) -> str:
 
 
 def _identity_block(
-    model: str, sandbox: str, mounts: list[tuple[str, str]], local: bool
+    model: str,
+    sandbox: str,
+    mounts: list[tuple[str, str]],
+    local: bool,
+    mode: str = "manual",
 ) -> list[Text]:
     """Left column: the wordmark, then what this session actually is."""
     lines: list[Text] = list(logo_lines())
@@ -771,7 +806,7 @@ def _identity_block(
         Text.from_markup(
             f"[{NOTE}]{model}[/{NOTE}] [{MUTED}]{glyph('dot')}[/{MUTED}] "
             + (
-                f"[{DETAIL}]asks first[/{DETAIL}]"
+                f"[{DETAIL}]{_MODE_NAMES[mode]}[/{DETAIL}]"
                 if local
                 else f"[{DETAIL}]sandboxed[/{DETAIL}]"
             )
@@ -866,11 +901,16 @@ def _read_answer() -> str:
         return "n"
 
 
-def make_approver(console: Console, renderer: Renderer | None = None):
+def make_approver(
+    console: Console,
+    renderer: Renderer | None = None,
+    unsure: Callable[[], bool] = lambda: False,
+):
     """Build the approval prompt for host mode.
 
     Lives here rather than in permissions.py so the gate stays free of any
-    rendering, the same way the loop is.
+    rendering, the same way the loop is. `unsure` says whether auto mode is on,
+    where being asked at all is the exception and deserves a reason.
     """
     from .permissions import Decision, Request, Risk
 
@@ -899,6 +939,8 @@ def make_approver(console: Console, renderer: Renderer | None = None):
             )
         if request.risk is Risk.DANGEROUS:
             console.print(f"  [{WARN}]this is a destructive operation[/{WARN}]")
+        if request.why and unsure():
+            console.print(Text(f"  auto mode was not sure: {printable(request.why)}", style=WARN))
 
         # Enter means yes for ordinary work, because approving every read is
         # most of what this prompt does. It does not for anything destructive

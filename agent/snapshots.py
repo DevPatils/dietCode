@@ -206,6 +206,22 @@ class Snapshotting:
         self.store.capture(path, "write", self._before(path))
         return self._inner.write_file(path, content)
 
+    def delete_file(self, path: str) -> None:
+        # Unlike a write, there is nothing left afterwards to recover from, so a
+        # file that cannot be copied faithfully is not deleted. U+FFFD is what
+        # undecodable bytes turn into: an image would come back ruined.
+        contents = self._before(path)
+        undoable = self.store.enabled
+        if undoable and (contents is None or "\ufffd" in contents):
+            raise SandboxError(
+                f"{path} was not deleted: it is missing, a folder, too large or not "
+                f"text, so /undo could not bring it back. If it has to go, use "
+                f"run_shell."
+            )
+        if undoable and self.store.capture(path, "delete", contents) is None:
+            raise SandboxError(f"{path} was not deleted: no copy could be saved first")
+        self._inner.delete_file(path)
+
     # No edit_file here on purpose: no Executor implements one. `edit_file` the
     # *tool* reads, substitutes and writes back through write_file, so both
     # tools are covered by the single interception above.

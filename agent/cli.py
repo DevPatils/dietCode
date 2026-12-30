@@ -33,6 +33,7 @@ from .auth import (
     resolve_key,
 )
 from .commands import auth_status, doctor, login, logout
+from .judge import Judge
 from .loop import (
     DEFAULT_CONTEXT_BUDGET,
     DEFAULT_MAX_ITERATIONS,
@@ -165,7 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     sandbox.add_argument(
         "--yes",
         action="store_true",
-        help="approve every action without asking (same as --mode auto)",
+        help="approve every action without asking or judging. Riskier than --mode auto",
     )
     sandbox.add_argument("--image", default=DEFAULT_IMAGE, help="sandbox container image")
     sandbox.add_argument(
@@ -305,33 +306,40 @@ def make_executor(
         if snapshots is not None:
             inner = Snapshotting(inner, snapshots)
 
-        # --yes is the older spelling of --mode auto; keep it working.
-        mode = Mode.AUTO if args.yes else Mode(args.mode)
+        mode = Mode.MANUAL if args.yes else Mode(args.mode)
+        policy = Policy.for_mode(mode)
+        # Real even with --yes: shift+tab can leave it, and from then on
+        # something has to do the asking.
+        approver = deny_all
+        if sys.stdin.isatty():
+            approver = make_approver(
+                console, renderer, unsure=lambda: policy.mode is Mode.AUTO
+            )
 
-        if mode is Mode.AUTO:
+        if args.yes:
+            policy.yes_to_everything = True
             console.print(
-                f"[{FAIL}] auto: every command runs without asking [/{FAIL}] "
+                f"[{FAIL}] --yes: every command runs without asking [/{FAIL}] "
                 f"[orange3]{root}[/orange3]"
             )
-            policy = Policy.for_mode(mode)
-            approver = deny_all  # unreachable while yes_to_everything is set
-        elif sys.stdin.isatty():
-            policy = Policy.for_mode(mode)
+        else:
             if mode is not Mode.MANUAL:
                 console.print(f"[dim]{mode.value}: {MODE_HELP[mode]}[/dim]")
-            approver = make_approver(console, renderer)
-        else:
-            # Nothing can be asked, so nothing destructive may happen. Silently
-            # approving here is how an automated run rewrites someone's files.
-            console.print(
-                "[orange3]not a terminal: actions that need approval will be "
-                "denied. Use --yes to override.[/orange3]"
-            )
-            policy = Policy.for_mode(mode)
-            approver = deny_all
+            if not sys.stdin.isatty():
+                # Nothing can be asked, so nothing destructive may happen.
+                # Silently approving is how an automated run rewrites files.
+                console.print(
+                    "[orange3]not a terminal: actions that need approval will be "
+                    "denied. Use --yes to override.[/orange3]"
+                )
 
         return PermissionGate(inner, root=root, approver=approver, policy=policy), []
 
+    if args.mode != Mode.MANUAL.value:
+        console.print(
+            f"[orange3]--mode {args.mode} has no effect in a sandbox: the container "
+            f"is the protection there[/orange3]"
+        )
     mounts = [DockerExecutor.parse_mount(m) for m in (args.mount or [])]
     if mounts and args.container:
         console.print(
@@ -503,6 +511,12 @@ def run_once(
     store: SessionStore | None = None,
 ) -> int:
     started = time.monotonic()
+    extras = build_agent_extras(args, executor, client, model, console, scaffold=True)
+    judge = getattr(executor, "judge", None)
+    if judge is not None:
+        judge.prepare(client, model, None, args.task)
+    if getattr(getattr(executor, "policy", None), "read_only", False):
+        extras.pop("verify_command", None)  # a plan changes nothing to verify
     try:
         result = agent_loop(
             args.task,
@@ -514,7 +528,7 @@ def run_once(
             context_budget=args.context_budget,
             max_total_tokens=args.max_tokens,
             on_event=None if args.quiet else renderer.on_event,
-            **build_agent_extras(args, executor, client, model, console, scaffold=True),
+            **extras,
         )
     except KeyboardInterrupt:
         renderer.close()
@@ -668,6 +682,9 @@ def main(argv: list[str] | None = None) -> int:
                       "asking before each command[/dim]")
         console.print("  [dim]dietcode doctor[/dim]   [dim]check the rest of your setup[/dim]")
         return 2
+
+    if isinstance(executor, PermissionGate):
+        executor.judge = Judge(client, model)
 
     install_signal_handlers(executor)
     atexit.register(executor.close)

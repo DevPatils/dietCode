@@ -115,19 +115,27 @@ The `[a]` line says exactly what it covers: `` `python` commands ``, or all file
 edits in this project folder. It lasts until you exit, and never extends to files
 outside the folder unless you say so for that folder.
 
-**How much it does before asking is a mode**, set with `--mode` or `/mode`:
+**How much it does before asking is a mode.** Press **shift+tab** to switch, or use
+`/mode` or `--mode`:
 
 | Mode | |
 | --- | --- |
-| `manual` | ask before every command and every write (default) |
-| `accept-edits` | write files freely, still ask before running commands |
-| `plan` | read and think, change nothing |
-| `auto` | do everything without asking (`--yes` is the same thing) |
+| `manual` | asks before edits and most commands (default) |
+| `accept-edits` | edits and deletes project files without asking, asks before commands |
+| `plan` | explores, shows you a plan, and asks how to carry it out |
+| `auto` | runs what it judges lower-risk, blocks the rest, rarely asks |
 
-`accept-edits` covers writes *inside* the working directory only. `plan` refuses
-without prompting, because a prompt you are not allowed to say yes to is theatre,
-and it tells the model it is planning so it describes the change instead of
-retrying.
+`accept-edits` covers files *inside* the working directory only, and never `.git`.
+
+`auto` decides about each command in three steps. Everyday ones (tests, linters,
+builds, `git commit`) just run. A fixed list of dangerous ones (`rm -rf`,
+force-pushing, publishing, piping a download into a shell) is always blocked.
+Anything in between is judged by the model you are using, which costs one small
+extra request, and dietcode asks you when it cannot decide. The judge sees the
+command and what you asked for. It does not see inside a script it is asked to run,
+and it can be wrong, so use `--sandbox` for code you do not trust.
+
+`--yes` is different: it runs everything, with no judging.
 
 **Every file change is snapshotted first**, so the looser modes are recoverable.
 `/undo` puts the last one back, `/undo all` reverts everything this session
@@ -330,8 +338,8 @@ project.
 **It records what happened.** The full transcript of every session is on disk, so
 you can go back and read exactly which command did what.
 
-None of that is containment. A shell command can leave the folder, and `--yes`
-or `--mode auto` turns the asking off entirely. Point it at work you are willing
+None of that is containment. A shell command can leave the folder, `auto` asks
+rarely, and `--yes` turns the asking off entirely. Point it at work you are willing
 to review, and read the prompts.
 
 Long sessions trim their own history: above `--context-budget` tokens the oldest

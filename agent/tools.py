@@ -97,6 +97,23 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "delete_file",
+            "description": (
+                "Delete one text file. Prefer this over a shell command: the user "
+                "can undo it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the file."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "find_files",
             "description": (
                 "List files matching a glob, e.g. '**/*.py' or 'src/*.ts'. "
@@ -605,6 +622,13 @@ def execute_tool(name: Any, arguments: Any, executor: Executor) -> str:
             if err:
                 return f"Error: {err}"
             return _edit_file(executor, path, old, new, args.get("replace_all"))
+
+        if name == "delete_file":
+            path, err = _require_str(args, "path")
+            if err:
+                return f"Error: {err}"
+            executor.delete_file(path)
+            return f"Deleted {path}"
 
         if name == "find_files":
             pattern, err = _require_str(args, "pattern")

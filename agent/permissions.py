@@ -55,6 +55,8 @@ class Request:
     root: str = ""
     folder: str = ""  # for a request outside the root: the folder it is about
     reply: str = ""  # what the user typed instead of yes or no
+    why: str = ""  # what a command does, or why auto mode is asking
+    blocked: bool = False  # refused by auto mode rather than by the user
 
     def refusal(self, plain: str) -> str:
         """What to tell the model after a no.
@@ -63,6 +65,12 @@ class Request:
         in tool output, and one ignored a typed correction for that reason. The
         loop sends them as a user message instead, via `take_replies`.
         """
+        if self.blocked:
+            return (
+                f"Auto mode blocked this: {self.why}. The user was not asked. Do not "
+                f"look for another way to do the same thing. Carry on without it if "
+                f"you can, otherwise tell the user what needs doing and why."
+            )
         if not self.reply:
             return plain
         return "Not done. The user sent a message instead of approving; read it next."
@@ -107,6 +115,8 @@ class Request:
 
 
 Approver = Callable[[Request], Decision]
+# (command, project folder) -> (allow | block | ask, why). See judge.py.
+Judge = Callable[[str, str], tuple[str, str]]
 
 
 # Commands that cannot change anything. Deliberately short: `sed` and `awk` are
@@ -132,14 +142,28 @@ _FIND_ACTIONS = {
 
 # Patterns worth naming explicitly in the prompt, so an approval is informed.
 _DANGEROUS = [
-    (re.compile(r"\brm\s+(-\w*[rf]\w*\s+)+"), "recursive or forced delete"),
+    (
+        re.compile(r"\brm\s+(-\w*[rf]\w*\s+)+|\brm\b[^|;&]*\s--(recursive|force)\b"),
+        "recursive or forced delete",
+    ),
+    (re.compile(r"\b(rd|rmdir)\b[^|;&]*\s/s\b", re.I), "deletes a whole folder"),
+    (re.compile(r"\b(del|erase)\b[^|;&]*\s/[sqf]\b", re.I), "forced delete"),
+    (
+        re.compile(r"\b(Remove-Item|ri)\b[^|;&]*\s-(r|fo)\w*", re.I),
+        "recursive or forced delete",
+    ),
+    (re.compile(r"\bformat\s+[a-z]:", re.I), "erases a drive"),
+    (re.compile(r"\breg\s+(add|delete|import)\b", re.I), "changes the Windows registry"),
     (re.compile(r"\bfind\b[^|;&]*\s-delete\b"), "deletes every file it finds"),
     (re.compile(r"\b(sudo|su)\b"), "runs as another user"),
     (re.compile(r"\b(mkfs|fdisk|dd)\b"), "writes raw devices"),
     (re.compile(r"\b(shutdown|reboot|halt)\b"), "stops the machine"),
     (re.compile(r"(curl|wget)[^|;&]*\|\s*(ba)?sh"), "pipes the network into a shell"),
     (re.compile(r"\bchmod\s+(-\w+\s+)*777\b"), "makes files world-writable"),
-    (re.compile(r"\bgit\s+push\b[^|;&]*--force"), "force-pushes"),
+    (re.compile(r"\bgit\s+push\b[^|;&]*\s(--force|-\w*f)"), "force-pushes"),
+    (re.compile(r"\bgit\s+clean\b[^|;&]*\s-\w*f"), "deletes files git does not track"),
+    (re.compile(r"\b(npm|pnpm|yarn|cargo)\s+publish\b"), "publishes a package"),
+    (re.compile(r"\btwine\s+upload\b"), "publishes a package"),
     (re.compile(r"\bgit\s+reset\b[^|;&]*--hard"), "discards local changes"),
     (re.compile(r":\(\)\s*\{.*\|.*&.*\}"), "fork bomb"),
     (re.compile(r">\s*/dev/[sh]d"), "writes to a disk device"),
@@ -296,6 +320,64 @@ def _segment_is_read_only(segment: str) -> bool:
     return program in _READ_ONLY_PROGRAMS and _arguments_read_only(program, parts[1:])
 
 
+# Work so ordinary that auto mode need not spend a request asking about it. For
+# some programs only certain subcommands qualify: `npm install x` runs whatever
+# x's author wrote, and `npm run deploy` goes live.
+_ROUTINE_PROGRAMS = {
+    "cd", "eslint", "jest", "mkdir", "mypy", "prettier", "pytest", "ruff", "touch",
+    "tsc", "vitest",
+}
+_SCRIPTS = {"build", "format", "lint", "test", "typecheck"}
+_ROUTINE_SUBCOMMANDS = {
+    "cargo": {"build", "check", "clippy", "fmt", "test"},
+    "git": {"add", "commit"},
+    "go": {"build", "fmt", "test", "vet"},
+    "npm": {"test"},
+    "pnpm": {"test"},
+    "yarn": {"test"},
+}
+
+
+def _is_routine(command: str) -> bool:
+    """Whether auto mode may run this without a second opinion.
+
+    Everything has to be recognised, in every part of the command. Anything
+    that names a place outside the folder, or that this parser cannot follow,
+    is left for the judge.
+    """
+    if command_programs(command) is None or ">" in command or "<" in command:
+        return False
+    if "$" in command or "%" in command:
+        return False
+    for segment in _segments(command):
+        if _segment_is_read_only(segment):
+            continue
+        try:
+            program, *args = shlex.split(segment)
+        except ValueError:
+            return False
+        for arg in args:
+            value = arg.split("=")[-1]
+            climbs = ".." in re.split(r"[\\/]", value)
+            if climbs or value.startswith(("/", "~", "\\")) or ":" in value[:2]:
+                return False
+        if program in _ROUTINE_PROGRAMS:
+            continue
+        if program in ("python", "python3", "py"):
+            if args[:1] == ["-m"] and args[1:2] in (["pytest"], ["unittest"]):
+                continue
+            return False
+        if program in ("npm", "pnpm", "yarn") and args[:1] == ["run"]:
+            if args[1:2] and args[1] in _SCRIPTS:
+                continue
+            return False
+        if not args or args[0] not in _ROUTINE_SUBCOMMANDS.get(program, ()):
+            return False
+        if program == "git" and any(a.startswith("--") for a in args):
+            return False  # --amend rewrites history, --no-verify skips checks
+    return True
+
+
 def classify(command: str) -> tuple[Risk, str]:
     """(risk, why). The strictest segment of a compound command wins."""
     for pattern, reason in _DANGEROUS:
@@ -319,20 +401,38 @@ class Mode(StrEnum):
     this file" is almost never about the individual file -- it is about how
     much you currently trust the run. Snapshots are what make the looser two
     reasonable: every edit is recoverable with /undo.
+
+    The order is the one shift+tab steps through.
     """
 
-    MANUAL = "manual"            # ask before anything that changes state
-    ACCEPT_EDITS = "accept-edits"  # file writes go through; commands still ask
-    PLAN = "plan"                # nothing executes; the turn produces a plan
-    AUTO = "auto"                # ask for nothing
+    MANUAL = "manual"
+    ACCEPT_EDITS = "accept-edits"
+    PLAN = "plan"
+    AUTO = "auto"
 
 
-MODE_HELP = {
-    Mode.MANUAL: "ask before every command and every write",
-    Mode.ACCEPT_EDITS: "write files freely, still ask before running commands",
-    Mode.PLAN: "read and think, but change nothing",
-    Mode.AUTO: "do everything without asking",
+MODE_LABEL = {
+    Mode.MANUAL: "Manual",
+    Mode.ACCEPT_EDITS: "Accept edits",
+    Mode.PLAN: "Plan",
+    Mode.AUTO: "Auto",
 }
+MODE_HELP = {
+    Mode.MANUAL: "asks before edits and most commands",
+    Mode.ACCEPT_EDITS: "edits and deletes project files without asking",
+    Mode.PLAN: "explores and presents a plan before editing",
+    Mode.AUTO: "runs what it judges lower-risk, blocks the rest, rarely asks",
+}
+
+PLAN_INSTRUCTIONS = """\
+Plan mode is on. You can read files, search, and run commands that only read. \
+Every edit and every other command will be refused, so do not try them.
+Explore until you know what has to change. Then call task_complete with the plan \
+as its summary: which files you will change and how, in order, and how you will \
+check the result. Write it as work still to do; nothing has been done yet. The \
+user will read it and decide whether you carry it out.
+If you need an answer from the user before you can plan, or they only asked a \
+question, reply in plain text instead."""
 
 
 @dataclass
@@ -343,18 +443,25 @@ class Policy:
     # what an agent does; prompting for each makes the tool unusable.
     auto_allow_read_only: bool = True
     auto_allow_reads: bool = True
-    # Approve everything, no prompts. Named to be hard to type by accident.
+    # --yes. Approve everything, no prompts, no judging. Not a mode, so that
+    # shift+tab can never land on it by accident.
     yes_to_everything: bool = False
     mode: Mode = Mode.MANUAL
 
     @classmethod
     def for_mode(cls, mode: Mode | str) -> Policy:
-        mode = Mode(mode)
-        return cls(yes_to_everything=mode is Mode.AUTO, mode=mode)
+        return cls(mode=Mode(mode))
 
-    @property
-    def writes_need_approval(self) -> bool:
-        return self.mode is Mode.MANUAL
+    def set_mode(self, mode: Mode | str) -> None:
+        self.mode = Mode(mode)
+        self.yes_to_everything = False
+
+    def next_mode(self) -> Mode:
+        modes = list(Mode)
+        # From --yes, step onto the strictest rather than past it.
+        following = 0 if self.yes_to_everything else modes.index(self.mode) + 1
+        self.set_mode(modes[following % len(modes)])
+        return self.mode
 
     @property
     def read_only(self) -> bool:
@@ -376,8 +483,11 @@ class PermissionGate:
         root: str | Path,
         approver: Approver,
         policy: Policy | None = None,
+        judge: Judge | None = None,
     ):
         self._inner = inner
+        # Auto mode's second opinion. Without one, auto asks instead.
+        self.judge = judge
         self.root = Path(root).resolve()
         self._approver = approver
         self.policy = policy or Policy()
@@ -409,6 +519,8 @@ class PermissionGate:
             return True
 
     def _permitted(self, request: Request) -> bool:
+        if self.policy.yes_to_everything:
+            return True
         if self.policy.read_only and request.risk is not Risk.READ_ONLY:
             # Plan mode. Refused without asking: the whole point is that this
             # turn cannot change anything, so a prompt would be theatre.
@@ -420,18 +532,21 @@ class PermissionGate:
             request.reply = self._replies[-1]
             self.denied_count += 1
             return False
-        if self.policy.yes_to_everything:
-            return True
         if (
-            request.action == "write"
+            request.action in ("write", "delete")
             and not request.outside_root
-            and not self.policy.writes_need_approval
+            and self.policy.mode in (Mode.ACCEPT_EDITS, Mode.AUTO)
+            and not self._is_git_internal(request.detail)
         ):
-            # accept-edits: writes inside the working directory go through,
-            # because snapshots make them recoverable. Outside it they do not
-            # -- nothing about this mode says "edit the rest of the disk".
+            # Inside the working directory these go through, because snapshots
+            # make them recoverable. Outside it they do not -- nothing about
+            # either mode says "edit the rest of the disk".
             self.approved.append(request)
             return True
+        # Before "always allow": a remembered `rm` must not cover `rm -rf`
+        # once nobody is looking at each command.
+        if self._auto_blocks(request):
+            return False
         if request.remember_keys <= self._remembered:
             return True
         if (
@@ -440,6 +555,10 @@ class PermissionGate:
             and self.policy.auto_allow_read_only
         ):
             return True
+        if self.policy.mode is Mode.AUTO and request.action == "run":
+            verdict = self._judged(request)
+            if verdict is not None:
+                return verdict
 
         decision = self._approver(request)
         if decision is Decision.ALWAYS:
@@ -448,23 +567,64 @@ class PermissionGate:
             self.denied_count += 1
             if request.reply:
                 self._replies.append(request.reply)
+                if self.judge is not None and hasattr(self.judge, "heard"):
+                    self.judge.heard(request.reply)
             return False
         self.approved.append(request)
         return True
+
+    def _is_git_internal(self, path: str) -> bool:
+        """Under .git: a hook written there is a command git runs later."""
+        try:
+            parts = Path(path).relative_to(self.root).parts
+        except ValueError:
+            return True
+        return any(part.lower() == ".git" for part in parts)
+
+    def _auto_blocks(self, request: Request) -> bool:
+        """Auto mode's fixed list. No judge, and nothing remembered, overrides it."""
+        if (
+            self.policy.mode is not Mode.AUTO
+            or request.action != "run"
+            or request.risk is not Risk.DANGEROUS
+        ):
+            return False
+        request.blocked = True
+        self.denied_count += 1
+        return True
+
+    def _judged(self, request: Request) -> bool | None:
+        """Auto mode's answer for a command, or None to ask the user."""
+        if _is_routine(request.detail):
+            self.approved.append(request)
+            return True
+        if self.judge is None:
+            request.why = "there is no safety check in this session"
+            return None
+        decision, reason = self.judge(request.detail, str(self.root))
+        if decision == "allow":
+            self.approved.append(request)
+            return True
+        request.why = reason or "it looked risky"
+        if decision == "block":
+            request.blocked = True
+            self.denied_count += 1
+            return False
+        return None
 
     # -- Executor -----------------------------------------------------------
 
     def run_shell(self, command: str, timeout: int = DEFAULT_TIMEOUT) -> ShellResult:
         risk, why = classify(command)
         request = Request(
-            action="run", detail=command, risk=risk, root=str(self.root)
+            action="run", detail=command, risk=risk, root=str(self.root), why=why
         )
         if not self._permitted(request):
             return ShellResult(
                 stdout="",
                 stderr=(
-                    "Plan mode: nothing may be run or changed. Describe what you "
-                    "would do instead, then stop."
+                    "Plan mode: this was not run, because it can change things. "
+                    "Put it in the plan instead."
                     if self.policy.read_only
                     else request.refusal(
                         "Denied by the user. Do not retry this command; either "
@@ -473,7 +633,6 @@ class PermissionGate:
                 ),
                 exit_code=DENIED_EXIT_CODE,
             )
-        del why
         return self._inner.run_shell(command, timeout=timeout)
 
     def read_file(self, path: str) -> str:
@@ -534,8 +693,8 @@ class PermissionGate:
         )
         if not self._permitted(request):
             raise SandboxError(
-                f"Plan mode: {path} was not written. Nothing may be changed this "
-                f"turn -- describe the change instead."
+                f"Plan mode: {path} was not written. Put the change in the plan "
+                f"instead."
                 if self.policy.read_only
                 else request.refusal(f"writing {path} was denied by the user")
             )
@@ -552,11 +711,18 @@ class PermissionGate:
             folder=str(self._resolve(path).parent),
         )
         if not self._permitted(request):
-            raise SandboxError(request.refusal(f"deleting {path} was denied by the user"))
+            raise SandboxError(
+                f"Plan mode: {path} was not deleted. Put it in the plan instead."
+                if self.policy.read_only
+                else request.refusal(f"deleting {path} was denied by the user")
+            )
         self._inner.delete_file(path)
 
     def environment(self) -> str:
-        return self._inner.environment()
+        # The mode belongs here because this part of the prompt is rebuilt every
+        # turn, so leaving plan mode takes these instructions away again.
+        described = self._inner.environment()
+        return f"{described}\n\n{PLAN_INSTRUCTIONS}" if self.policy.read_only else described
 
     def close(self) -> None:
         self._inner.close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from .loop import (
     estimate_tokens,
     make_client,
 )
-from .permissions import MODE_HELP, Mode
+from .permissions import MODE_HELP, MODE_LABEL, Mode
 from .prompts import Choice, choose, confirm, interactive
 from .sandbox import SandboxError
 from .sessions import SessionStore, describe, fork, list_sessions
@@ -67,7 +68,7 @@ COMMANDS = {
     "/model": "pick a model; it is remembered for next time",
     "/sessions": "past sessions in this project",
     "/fork": "branch this conversation into a new session",
-    "/mode": "how much it may do before asking (manual, accept-edits, plan, auto)",
+    "/mode": "how much it may do before asking; shift+tab switches too",
     "/undo": "put back the last file the agent changed (/undo all for everything)",
     "/changes": "files this session has changed",
     "/clear": "forget the conversation (the sandbox and its files stay)",
@@ -87,20 +88,27 @@ PLACEHOLDERS = [
 
 
 def _read_input(
-    console: Console, status: str | None = None, placeholder: str | None = None
+    console: Console,
+    status: Callable[[], str] | None = None,
+    placeholder: str | None = None,
+    on_shift_tab: Callable[[], None] | None = None,
 ) -> str:
     """Prompt with history, arrow-key editing, and a pinned status bar.
 
     Falls back to input() when prompt_toolkit is missing or stdin is not a
     terminal -- piping a script in must still work, and prompt_toolkit raises
     on a non-tty rather than degrading.
+
+    `status` is called on every redraw, so switching mode shows at once.
     """
     marker = glyph("prompt")
     if sys.stdin.isatty():
         try:
             from prompt_toolkit import PromptSession
+            from prompt_toolkit.filters import has_completions
             from prompt_toolkit.formatted_text import ANSI
             from prompt_toolkit.history import InMemoryHistory
+            from prompt_toolkit.key_binding import KeyBindings
             from prompt_toolkit.styles import Style
 
             from .completion import SlashCompleter
@@ -122,11 +130,21 @@ def _read_input(
                         }
                     ),
                 )
+            bindings = KeyBindings()
+
+            # Not while the command menu is open: there it means "previous".
+            @bindings.add("s-tab", filter=~has_completions)
+            def _switch(event: Any) -> None:
+                if on_shift_tab is not None:
+                    on_shift_tab()
+                    event.app.invalidate()
+
             # prompt_toolkit renders these itself, so they are raw escapes
             # rather than rich markup.
             return _read_input._session.prompt(  # type: ignore[attr-defined]
                 ANSI(f"\x1b[1;91m{marker}\x1b[0m "),
-                bottom_toolbar=ANSI(status) if status else None,
+                key_bindings=bindings,
+                bottom_toolbar=(lambda: ANSI(status())) if status else None,
                 placeholder=ANSI(f"\x1b[38;5;240m{placeholder}\x1b[0m")
                 if placeholder
                 else None,
@@ -212,8 +230,12 @@ class Session:
         return status_bar(
             location=location,
             sandbox=sandbox_label(
-                getattr(self.executor, "container", None), self.mounts, self.local
+                getattr(self.executor, "container", None),
+                self.mounts,
+                self.local,
+                self._mode_name(),
             ),
+            hint="shift+tab to switch mode" if self.policy is not None else "",
             model=self.model,
             context_left=context_percent(used, self.context_budget),
             width=self.console.width,
@@ -544,6 +566,37 @@ class Session:
         """The gate's policy, if this session has a gate at all."""
         return getattr(self.executor, "policy", None)
 
+    def _mode_name(self) -> str:
+        if self.policy is None:
+            return Mode.MANUAL.value
+        return "never" if self.policy.yes_to_everything else self.policy.mode.value
+
+    def _next_mode(self) -> None:
+        if self.policy is not None:
+            self.policy.next_mode()
+
+    def _offer_plan(self) -> bool:
+        """After a plan: carry it out, and how? True once a mode is chosen."""
+        chosen = choose(
+            self.console,
+            "Carry out this plan?",
+            [
+                Choice("auto", "Yes, in auto mode", MODE_HELP[Mode.AUTO]),
+                Choice("accept-edits", "Yes, accept edits", "still asks before commands"),
+                Choice("manual", "Yes, ask me each time", MODE_HELP[Mode.MANUAL]),
+                Choice("", "No, keep planning", "then type what to change"),
+            ],
+        )
+        if not chosen:
+            self.console.print(
+                f"[{MUTED}]still in plan mode {glyph('dash')} say what to change, or "
+                f"shift+tab to leave it[/{MUTED}]\n"
+            )
+            return False
+        self.policy.set_mode(chosen)
+        self.console.print()
+        return True
+
     def _cmd_mode(self, args: list[str]) -> None:
         policy = self.policy
         if policy is None:
@@ -564,7 +617,7 @@ class Session:
             chosen = choose(
                 self.console,
                 "How much should it do before asking?",
-                [Choice(m.value, m.value, MODE_HELP[m]) for m in Mode],
+                [Choice(m.value, MODE_LABEL[m], MODE_HELP[m]) for m in Mode],
                 selected=str(policy.mode),
             )
             if chosen is None:
@@ -572,16 +625,15 @@ class Session:
                 return
             chosen = Mode(chosen)
 
-        policy.mode = chosen
-        policy.yes_to_everything = chosen is Mode.AUTO
-        style = WARN if chosen is Mode.AUTO else NOTE
+        policy.set_mode(chosen)
         self.console.print(
-            f"[{style}]{chosen.value}[/{style}] [{MUTED}]{glyph('dash')} "
+            f"[{NOTE}]{MODE_LABEL[chosen]}[/{NOTE}] [{MUTED}]{glyph('dash')} "
             f"{MODE_HELP[chosen]}[/{MUTED}]"
         )
-        if chosen is Mode.AUTO:
+        if chosen in (Mode.ACCEPT_EDITS, Mode.AUTO):
             self.console.print(
-                f"[{MUTED}]/undo still puts back anything a file tool changed."
+                f"[{MUTED}]/undo puts back files it edits or deletes, but not what "
+                f"commands change."
                 f"[/{MUTED}]"
             )
         self.console.print()
@@ -691,10 +743,26 @@ class Session:
             # No new message: the request being worked on has to stay the latest
             # one, because that is the one trimming never drops.
             status = self._run_loop(None)
+        # Only a finished plan: in plan mode a question is answered in plain
+        # text, which ends as "stopped", and there is nothing to approve.
+        if (
+            status == "complete"
+            and self.policy is not None
+            and self.policy.read_only
+            and interactive()
+            and self._offer_plan()
+        ):
+            self.run_turn("I approve the plan. Carry it out now.")
 
     def _run_loop(self, task: str | None) -> str | None:
         """One agent_loop call, recorded. Returns its status, or None if interrupted."""
         started = time.monotonic()
+        judge = getattr(self.executor, "judge", None)
+        if judge is not None:
+            judge.prepare(self.client, self.model, self.history, task)
+        extras = dict(self.extras)
+        if self.policy is not None and self.policy.read_only:
+            extras.pop("verify_command", None)  # a plan changes nothing to verify
         try:
             result = agent_loop(
                 task,
@@ -707,7 +775,7 @@ class Session:
                 max_total_tokens=self.max_total_tokens,
                 history=self.history,
                 on_event=self.renderer.on_event,
-                **self.extras,
+                **extras,
             )
         except KeyboardInterrupt:
             # The turn is discarded rather than half-kept: a transcript with
@@ -725,6 +793,8 @@ class Session:
 
         self.history = result.messages
         self.total_tokens += result.usage.get("total_tokens", 0)
+        if judge is not None:
+            self.total_tokens += judge.take_tokens()
         self.total_steps += result.steps
         if task is not None:
             self.turns += 1
@@ -746,6 +816,7 @@ class Session:
             str(getattr(self.executor, "container", None) or getattr(self.executor, "root", ".")),
             self.mounts,
             self.local,
+            self._mode_name(),
         )
 
         while True:
@@ -753,7 +824,8 @@ class Session:
             try:
                 text = _read_input(
                     self.console,
-                    status=self._status_bar(),
+                    status=self._status_bar,
+                    on_shift_tab=self._next_mode,
                     # Only on the first, empty prompt -- a suggestion after the
                     # conversation has started is noise.
                     placeholder=PLACEHOLDERS[0] if self.turns == 0 else None,

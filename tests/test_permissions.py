@@ -412,9 +412,14 @@ def test_auto_asks_for_nothing(mode_gate):
     assert (root / "a.py").read_text() == "x"
 
 
-def test_yes_to_everything_is_what_auto_sets(mode_gate):
-    gate, _approver, _root = mode_gate("auto")
-    assert gate.policy.yes_to_everything is True
+def test_auto_is_not_the_same_as_yes(mode_gate):
+    """It used to be, and ran `rm -rf` without a word."""
+    gate, approver, root = mode_gate("auto")
+    (root / "keep").mkdir()
+    result = gate.run_shell("rm -rf keep")
+    assert gate.policy.yes_to_everything is False
+    assert "Auto mode blocked this" in result.stderr
+    assert (root / "keep").exists() and approver.seen == []
 
 
 def test_every_mode_has_a_description():
