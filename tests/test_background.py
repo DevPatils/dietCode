@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -101,7 +102,9 @@ def test_ctrl_c_while_it_starts_stops_it(local, monkeypatch):
     def interrupt(_seconds):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(background.time, "sleep", interrupt)
+    # Only its own sleep: on Linux, waiting for a stopped process sleeps too.
+    clock = SimpleNamespace(monotonic=time.monotonic, sleep=interrupt)
+    monkeypatch.setattr(background, "time", clock)
     with pytest.raises(KeyboardInterrupt):
         make_background_handlers(local)["start_background"](
             {"command": f"{PYTHON} -c \"import time; time.sleep(60)\""}
