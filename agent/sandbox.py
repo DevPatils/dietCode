@@ -16,6 +16,7 @@ that is the point of the split.
 from __future__ import annotations
 
 import base64
+import codecs
 import os
 import platform
 import re
@@ -24,8 +25,11 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 import uuid
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -213,8 +217,8 @@ def _decode(raw: bytes | None) -> str:
     return (raw or b"").decode("utf-8", errors="replace")
 
 
-def _kill_tree(proc: subprocess.Popen) -> tuple[bytes | None, bytes | None]:
-    """Stop a command and everything it started; return what it had printed.
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop a command and everything it started.
 
     Killing only the shell leaves the real program (node, python) alive and holding
     the output pipes, so waiting for the output waits for the program: a dev server
@@ -234,17 +238,90 @@ def _kill_tree(proc: subprocess.Popen) -> tuple[bytes | None, bytes | None]:
     if proc.poll() is None:
         proc.kill()
     try:
-        return proc.communicate(timeout=3)
-    except subprocess.TimeoutExpired as exc:
-        return exc.stdout, exc.stderr  # something escaped; never wait on it
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass  # something escaped; never wait on it
 
 
 def stop_process_tree(proc: subprocess.Popen) -> None:
     _kill_tree(proc)
 
 
+def _follow(
+    proc: subprocess.Popen, timeout: float, on_output: Callable[[str], None] | None
+) -> tuple[str, str, bool]:
+    """Wait for a command: (stdout, stderr, whether it ran out of time).
+
+    `on_output` gets what it prints as it prints it, both streams together. It is
+    called from this thread, never from the ones reading, and what it is given is
+    only for showing: the two streams are still returned whole.
+    """
+    kept: tuple[list[bytes], list[bytes]] = ([], [])
+    fresh: deque[tuple[int, bytes]] = deque()
+
+    def read(which: int, pipe: Any) -> None:
+        try:
+            while chunk := pipe.read1(65_536):
+                kept[which].append(chunk)
+                if on_output is not None:
+                    fresh.append((which, chunk))
+        except (OSError, ValueError):
+            pass  # closed because it was stopped
+
+    readers = [
+        threading.Thread(target=read, args=(which, pipe), daemon=True)
+        for which, pipe in enumerate((proc.stdout, proc.stderr))
+    ]
+    # A character can be split between two reads.
+    decoders = [codecs.getincrementaldecoder("utf-8")(errors="replace") for _ in readers]
+
+    def show() -> None:
+        text = ""
+        while fresh:
+            which, chunk = fresh.popleft()
+            text += decoders[which].decode(chunk)
+        if text and on_output is not None:
+            on_output(text)
+
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        for reader in readers:
+            reader.start()
+        while True:
+            # In short waits: Windows does not deliver ctrl-c during a long one.
+            wait = max(0.0, min(0.1, deadline - time.monotonic()))
+            waiting = next((r for r in readers if r.is_alive()), None)
+            if waiting is not None:
+                waiting.join(wait)
+            else:
+                try:
+                    proc.wait(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            show()
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _kill_tree(proc)
+                for reader in readers:
+                    reader.join(3)
+                break
+        show()
+    except BaseException:  # ctrl-c: do not leave the command running
+        _kill_tree(proc)
+        raise
+    for reader, pipe in zip(readers, (proc.stdout, proc.stderr), strict=True):
+        if not reader.is_alive() and pipe is not None:
+            pipe.close()
+    return _decode(b"".join(kept[0])), _decode(b"".join(kept[1])), timed_out
+
+
 class LocalExecutor:
     """Runs on the host. No isolation -- development and tests only."""
+
+    # Set by the CLI to show what a command prints while it runs.
+    on_output: Callable[[str], None] | None = None
 
     def __init__(self, workdir: str | os.PathLike[str] | None = None):
         self.workdir = Path(workdir or Path.cwd()).resolve()
@@ -267,35 +344,21 @@ class LocalExecutor:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                # Python holds its output back when it is not going to a terminal.
+                env={**os.environ, "PYTHONUNBUFFERED": "1"} if self.on_output else None,
                 start_new_session=os.name != "nt",  # so _kill_tree can reach it all
             )
         except OSError as exc:
             raise SandboxError(f"could not run command: {exc}") from None
 
-        deadline = time.monotonic() + timeout
-        try:
-            while True:
-                # In short waits: Windows does not deliver ctrl-c during a long one.
-                wait = max(0.0, min(0.5, deadline - time.monotonic()))
-                try:
-                    stdout, stderr = proc.communicate(timeout=wait)
-                    break
-                except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        stdout, stderr = _kill_tree(proc)
-                        return ShellResult(
-                            stdout=_decode(stdout),
-                            stderr=_decode(stderr) + f"\n[timed out after {timeout}s]",
-                            exit_code=124,
-                            timed_out=True,
-                        )
-        except BaseException:  # ctrl-c: do not leave the command running
-            _kill_tree(proc)
-            raise
+        stdout, stderr, timed_out = _follow(proc, timeout, self.on_output)
+        if timed_out:
+            stderr += f"\n[timed out after {timeout}s]"
         return ShellResult(
-            stdout=_decode(stdout),
-            stderr=_decode(stderr),
-            exit_code=proc.returncode,
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=124 if timed_out else proc.returncode,
+            timed_out=timed_out,
         )
 
     def read_file(self, path: str) -> str:
@@ -451,6 +514,9 @@ class DockerExecutor:
     Pass ``container`` to attach to a container someone else owns; leave it None
     to create and own one.
     """
+
+    # As on LocalExecutor. The benchmark never sets it, so nothing there changes.
+    on_output: Callable[[str], None] | None = None
 
     def __init__(
         self,
@@ -652,13 +718,29 @@ class DockerExecutor:
 
     # -- exec ---------------------------------------------------------------
 
-    def _raw_exec(self, argv: list[str], timeout: int = 60) -> tuple[int, str, str]:
+    def _raw_exec(
+        self,
+        argv: list[str],
+        timeout: int = 60,
+        on_output: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
         """Run argv inside the container. The single seam subclasses override."""
         docker_argv = [self._docker_path(), "exec"]
         if self.user:
             docker_argv += ["-u", self.user]
+        if on_output is not None:
+            docker_argv += ["-e", "PYTHONUNBUFFERED=1"]
         docker_argv += ["-w", self.workdir, self.container, *argv]
         try:
+            if on_output is not None:
+                live = subprocess.Popen(
+                    docker_argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                stdout, stderr, timed_out = _follow(live, timeout, on_output)
+                return 124 if timed_out else live.returncode, stdout, stderr
             proc = subprocess.run(docker_argv, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             return 124, _decode(exc.stdout), _decode(exc.stderr)
@@ -667,6 +749,9 @@ class DockerExecutor:
         return proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
 
     def run_shell(self, command: str, timeout: int = DEFAULT_TIMEOUT) -> ShellResult:
+        # Only named when someone is watching: the benchmark's _raw_exec has no such
+        # argument.
+        watched: dict[str, Any] = {"on_output": self.on_output} if self.on_output else {}
         exit_code, stdout, stderr = self._raw_exec(
             [
                 "sh", "-c", _SHELL_WRAPPER, "sh",
@@ -675,6 +760,7 @@ class DockerExecutor:
             # Container-side `timeout` should fire first; this is the backstop
             # for a wedged docker client, not the primary mechanism.
             timeout=timeout + 15,
+            **watched,
         )
         timed_out = exit_code == 124
         if timed_out:

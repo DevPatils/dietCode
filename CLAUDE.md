@@ -232,7 +232,7 @@ These encode failures already hit; changing them will silently break runs.
 - **The prompt never states the environment; the executor does** (`environment()`,
   folded in by `with_environment`). It used to claim a Linux container on every run,
   including on a Windows host.
-- **`_unwrap` must peel the permission gate as well as the snapshots.** The gate is the
+- **`unwrap` must peel the permission gate as well as the snapshots.** The gate is the
   outer layer, so stopping at it re-snapshotted every restore. Test undo against the
   full stack, not the snapshotting layer alone.
 - **On `context_length_exceeded`, shrink relative to what was actually sent**, not to the
@@ -300,6 +300,9 @@ These encode failures already hit; changing them will silently break runs.
   the last *two* turns get one, because a reminder added to the newest result never
   matches again. Requests with no tools are asked once, so they are not marked: saving
   costs 25% extra on Claude. A service that refuses the fields is asked again without them.
+- **Some models take tools only without streaming** (DeepSeek R1 through Vercel, which
+  lists it as able to use tools). `OpenAITransport` asks again unstreamed, remembers the
+  model, and hands the text to `on_text`, or a streaming caller would show nothing.
 - **`prompt_tokens` is always the whole request, cached part included.** Anthropic's
   `input_tokens` leaves it out, and the context meter would see the conversation vanish.
 - **`on_progress` is only called where the conversation can be carried on from**: every
@@ -316,6 +319,15 @@ These encode failures already hit; changing them will silently break runs.
   already taken is an error, or another program answering would pass for ours. Stop the
   whole group, and check that it is gone: in dash `kill -TERM -- -PID` fails, and stopping
   one in a container reported success while it kept running.
+- **Live output is `Executor.on_output`, set by the CLI on the unwrapped executor.** The
+  loop knows nothing about it and the benchmark never sets it, so `_raw_exec` is called
+  without it there. It is called from the waiting thread, not the reading ones, and is
+  only for showing: the result comes from the two streams kept whole (`_follow`).
+- **Only finished blocks of a streamed reply are printed for good** (`finished_blocks`).
+  The last one is redrawn as it grows, because the next word can still change it, and
+  never taller than the window, because what scrolled off cannot be redrawn. Redrawing
+  and printing take turns (`_drawing`): rich's own refresh erased finished blocks. HTML is off
+  in our parser: with it on, "add a <div>" loses the `<div>`.
 - **`curl` to this machine is read-only only with flags known to be** (`_asks_own_machine`).
 - **Never send a key to a provider it may not belong to.** `detect_provider` only
   answers for prefixes that belong to one company; a bare `sk-` is used by several, so

@@ -73,18 +73,21 @@ def test_a_command_that_asks_a_question_does_not_wait_for_an_answer(tmp_path):
 
 
 def test_ctrl_c_stops_the_command_too(tmp_path, monkeypatch):
-    real, calls = subprocess.Popen.communicate, []
+    real, started = subprocess.Popen, []
 
-    def interrupted(self, *args, **kwargs):
-        calls.append(self)
-        if len(calls) == 1:
-            raise KeyboardInterrupt
-        return real(self, *args, **kwargs)
+    def popen(*args, **kwargs):
+        started.append(real(*args, **kwargs))
+        return started[-1]
 
-    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    def interrupted(_text):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    ex = LocalExecutor(tmp_path)
+    ex.on_output = interrupted
     with pytest.raises(KeyboardInterrupt):
-        LocalExecutor(tmp_path).run_shell('python -c "import time; time.sleep(30)"', timeout=60)
-    assert calls[0].poll() is not None
+        ex.run_shell('python -c "import time; print(1); time.sleep(30)"', timeout=60)
+    assert started[0].poll() is not None
 
 
 def test_local_shell_timeout(tmp_path):

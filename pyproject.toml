@@ -32,6 +32,7 @@ dependencies = [
     "google-genai>=1.0.0",
     "anthropic>=0.40.0",
     "rich>=13.0.0",
+    "markdown-it-py>=2.2.0",  # rich needs it too
     "prompt_toolkit>=3.0.0",
     # Stores API keys in the OS keychain. Falls back to a 0600 file when the
     # platform has no usable backend, so it is a soft requirement in practice.

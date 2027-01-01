@@ -68,7 +68,7 @@ from .sessions import (
     list_sessions,
     load_messages,
 )
-from .snapshots import SnapshotStore, Snapshotting
+from .snapshots import SnapshotStore, Snapshotting, unwrap
 from .subagent import SPAWN_TOOL, make_spawn_handler
 from .tools import tools_for
 from .ui import FAIL, Renderer, make_approver, turn_footer, use_utf8_stdout, welcome
@@ -705,6 +705,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if isinstance(executor, PermissionGate):
         executor.judge = Judge(client, model)
+    if not args.quiet:
+        # On the one that runs the commands: the layers around it only pass them on.
+        unwrap(executor).on_output = renderer.on_output
 
     install_signal_handlers(executor)
     atexit.register(executor.close)

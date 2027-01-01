@@ -44,6 +44,7 @@ class OpenAITransport:
         # so its requests reach the machine that already holds the conversation.
         self._session = uuid.uuid4().hex
         self._ask_for_caching = True
+        self._answers_whole: set[str] = set()  # models that cannot stream with tools
 
     def _with_caching(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """The same request, asking for caching in the way this service takes it."""
@@ -63,7 +64,9 @@ class OpenAITransport:
             return send(**asking)
         except Exception as exc:  # noqa: BLE001 - classified by the caller
             if getattr(exc, "status_code", None) not in (400, 422) or (
-                shape.failed_generation_text(exc) or "stream_options" in str(exc).lower()
+                shape.failed_generation_text(exc)
+                or "stream_options" in str(exc).lower()
+                or _no_streaming_with_tools(exc)
             ):
                 raise
             # Paying full price beats losing the turn. If that was not the reason,
@@ -81,12 +84,18 @@ class OpenAITransport:
         stream: bool = False,
         on_text: Callable[[str], None] | None = None,
     ) -> Completion:
+        if stream and tools and model in self._answers_whole:
+            return self._all_at_once(model, messages, tools, on_text)
         kwargs = shape.build_kwargs(
             model, shape.clean_messages(messages), tools, stream, self._include_usage
         )
         try:
             raw = self._create(kwargs)
         except Exception as exc:  # noqa: BLE001 - classified by the caller
+            if stream and tools and _no_streaming_with_tools(exc):
+                done = self._all_at_once(model, messages, tools, on_text)
+                self._answers_whole.add(model)
+                return done
             # Not every OpenAI-compatible server knows stream_options. Losing
             # the token count beats losing the turn.
             if self._include_usage and "stream_options" in str(exc).lower():
@@ -101,6 +110,19 @@ class OpenAITransport:
                     return Completion(content=rejected, rejected=True)
                 raise
         return shape.from_stream(raw, on_text) if stream else shape.from_response(raw)
+
+    def _all_at_once(
+        self,
+        model: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]],
+        on_text: Callable[[str], None] | None,
+    ) -> Completion:
+        """The turn without streaming, for a caller that asked for it streamed."""
+        done = self.complete(model=model, messages=messages, tools=tools)
+        if on_text is not None and done.content and not done.rejected:
+            on_text(done.content)  # it shows only what arrives this way
+        return done
 
     def check_key(self) -> None:
         """Raise if the key is refused. Free: listing models costs no tokens."""
@@ -117,6 +139,18 @@ class OpenAITransport:
 
     def is_quota_exhausted(self, exc: Exception) -> bool:
         return _daily_cap(exc)
+
+
+def _no_streaming_with_tools(exc: Exception) -> bool:
+    """DeepSeek R1 through Vercel: "This model doesn't support tool use in streaming
+    mode." There is no code for it, only the words."""
+    text = str(exc).lower()
+    return (
+        getattr(exc, "status_code", None) in (400, 422)
+        and "tool" in text
+        and "streaming" in text
+        and "support" in text
+    )
 
 
 def _openai_transient(exc: Exception) -> bool:

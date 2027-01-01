@@ -16,12 +16,16 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from markdown_it import MarkdownIt
 from rich import box as rich_box
 from rich.cells import cell_len
-from rich.console import Console, Group
-from rich.markdown import Markdown
+from rich.console import Console, Group, RenderableType
+from rich.live import Live
+from rich.markdown import Heading, Markdown
 from rich.markup import escape
 from rich.panel import Panel
+from rich.segment import SegmentLines
+from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
@@ -79,6 +83,11 @@ def use_utf8_stdout() -> None:
 # still goes to the model -- this is only what the human sees.
 MAX_RESULT_LINES = 14
 MAX_RESULT_WIDTH = 2000
+
+# How much of a command's output to show while it is still running.
+LIVE_LINES = 5
+# How often a reply being written is redrawn.
+REDRAW_SECONDS = 0.1
 
 # How much of an edit to show. Longer than a tool result, because this is what
 # the user is about to approve.
@@ -300,6 +309,11 @@ def humanize_error(message: str, provider: str | None = None) -> tuple[str, str]
         return "API key rejected", _key_advice(provider)
     if "connection" in low or "timed out" in low or "timeout" in low:
         return "could not reach the API", "network or provider issue; retried already"
+    if re.search(r"(does not|doesn't|not) support(ed)? (the )?(tool|function)", low):
+        return (
+            "this model cannot use tools",
+            "dietcode needs them to read files and run commands. Pick another with /model",
+        )
     if "model" in low and (
         "not found" in low or "does not exist" in low or "decommissioned" in low
     ):
@@ -325,6 +339,60 @@ def collapse(output: str, max_lines: int = MAX_RESULT_LINES) -> str:
     return "\n".join([*head, f"{ell} {hidden} more lines {ell}", *tail])
 
 
+# Not rich's own parser: with HTML on, "add a <div> here" loses the <div>.
+_parser = MarkdownIt("commonmark", {"html": False}).enable(["strikethrough", "table"])
+
+
+class _Heading(Heading):
+    """On the left like everything else. Rich centres them, or puts them in a box."""
+
+    def __rich_console__(self, _console: Any, _options: Any) -> Any:
+        self.text.justify = "left"
+        yield self.text
+
+
+class _Markdown(Markdown):
+    elements = {**Markdown.elements, "heading_open": _Heading}
+
+
+def markdown(text: str, style: str = "none") -> Markdown:
+    """A model's text, formatted."""
+    # hyperlinks off, so the address is written out: not every terminal can click.
+    shown = _Markdown("", style=style, hyperlinks=False)
+    shown.markup = printable(text)
+    shown.parsed = _parser.parse(shown.markup)
+    for token in shown.parsed:
+        for child in token.children or []:
+            if child.type == "softbreak":  # keep the model's own line breaks
+                child.type = "hardbreak"
+    return shown
+
+
+def finished_blocks(text: str) -> int:
+    """How much of a reply still being written can no longer change.
+
+    Everything before the last paragraph, list, table or code block: the next word
+    may still belong to that one.
+    """
+    whole_lines = text[: text.rfind("\n") + 1]
+    starts = [t.map[0] for t in _parser.parse(whole_lines) if t.level == 0 and t.map]
+    if not starts:
+        return 0
+    return sum(len(line) for line in whole_lines.splitlines(keepends=True)[: starts[-1]])
+
+
+def last_lines(output: str, count: int = LIVE_LINES) -> list[str]:
+    """The end of a running command's output, as a terminal would be showing it."""
+    lines = []
+    for line in output.replace("\r\n", "\n").split("\n"):
+        # A progress bar redraws itself by going back to the start of its line.
+        line = line.rstrip("\r").rpartition("\r")[2]
+        line = printable(_strip_ansi(line).expandtabs(4)).rstrip()
+        if line:
+            lines.append(line)
+    return lines[-count:]
+
+
 class Renderer:
     """Consumes loop events and draws them."""
 
@@ -336,6 +404,12 @@ class Renderer:
         self.show_steps = show_steps
         self._status: Any = None
         self._streaming = False
+        self._reply = ""  # the part of a streamed reply not printed for good yet
+        self._reply_live: Live | None = None
+        self._drawing = threading.RLock()  # one at a time: redrawing, or printing above
+        self._reply_started = False
+        self._reply_spinner = Spinner("dots", Text("writing", style=DETAIL), style=MARKER)
+        self._output: str | None = None  # None: what is running is not a command
         self._label = ""
         self._started = 0.0
         self._timer: Any = None
@@ -350,9 +424,10 @@ class Renderer:
             self._status.stop()
             self._status = None
 
-    def _start_status(self, label: str) -> None:
+    def _start_status(self, label: str, shows_output: bool = False) -> None:
         self._stop_status()
         self._label = label
+        self._output = "" if shows_output else None
         self._started = time.monotonic()
         self._status = self.console.status(
             self._status_text(), spinner="dots", spinner_style=MARKER
@@ -365,6 +440,26 @@ class Renderer:
         clock = f" [{MUTED}]{elapsed:.0f}s[/{MUTED}]" if elapsed >= 2 else ""
         hint = f" [{MUTED}](ctrl-c to interrupt)[/{MUTED}]" if elapsed >= 12 else ""
         return f"[{DETAIL}]{self._label}[/{DETAIL}]{clock}{hint}"
+
+    def _status_view(self) -> RenderableType:
+        lines = last_lines(self._output) if self._output else []
+        if not lines:
+            return self._status_text()
+        return Group(
+            Text.from_markup(self._status_text()),
+            *[Text(line, style=OUTPUT, no_wrap=True, overflow="ellipsis") for line in lines],
+        )
+
+    def on_output(self, text: str) -> None:
+        """What the running command just printed. Shown under the spinner, and gone
+        when it finishes: the result is printed then."""
+        if self._status is None or self._output is None:
+            return  # a search or a file tool: its result is all there is to see
+        self._output = (self._output + text)[-8_000:]
+        try:
+            self._status.update(self._status_view())
+        except Exception:  # noqa: BLE001 - a repaint failure must not kill a run
+            pass
 
     def _tick_timer(self) -> None:
         """Refresh the elapsed counter once a second.
@@ -382,7 +477,7 @@ class Renderer:
         if self._status is None:
             return
         try:
-            self._status.update(self._status_text())
+            self._status.update(self._status_view())
         except Exception:  # noqa: BLE001 - a repaint failure must not kill a run
             return
         self._tick_timer()
@@ -397,15 +492,63 @@ class Renderer:
 
     def resume(self) -> None:
         """Put the spinner back after a question interrupted it."""
-        self._start_status(self._label)
+        self._start_status(self._label, shows_output=self._output is not None)
+
+    # -- a reply as it is written ---------------------------------------------
+
+    def _reply_view(self) -> RenderableType:
+        """The block being written now, with the spinner under it."""
+        lines = self.console.render_lines(markdown(self._reply), pad=False)
+        # Never taller than the window: what scrolls off cannot be redrawn.
+        lines = lines[-max(3, min(20, self.console.height - 5)) :]
+        return Group(SegmentLines(lines, new_lines=True), self._reply_spinner)
+
+    def _redraw(self, live: Live) -> None:
+        """Keep the reply on screen up to date until it is finished.
+
+        Not Live's own refresh: it does not wait for a print to finish, so it could
+        move the cursor from under one and have a finished block erased.
+        """
+        while True:
+            time.sleep(REDRAW_SECONDS)
+            with self._drawing:
+                if self._reply_live is not live:
+                    return
+                try:
+                    live.refresh()
+                except Exception:  # noqa: BLE001 - a repaint failure must not kill a run
+                    return
+
+    def _print_reply(self, text: str) -> None:
+        if not text.strip():
+            return
+        lines = self.console.render_lines(markdown(text), pad=False)
+        # Some blocks bring blank lines of their own; between two there is one.
+        while lines and not "".join(s.text for s in lines[0]).strip():
+            del lines[0]
+        while lines and not "".join(s.text for s in lines[-1]).strip():
+            del lines[-1]
+        if self._reply_started:
+            self.console.print()
+        self._reply_started = True
+        self.console.print(SegmentLines(lines, new_lines=True), end="")
 
     # -- events -------------------------------------------------------------
 
     def _end_stream(self) -> None:
         """Close off a partial streamed line so the next output starts clean."""
-        if self._streaming:
+        if not self._streaming:
+            return
+        self._streaming = False
+        if self._reply_live is None:
             self.console.print()
-            self._streaming = False
+            return
+        with self._drawing:
+            rest, self._reply = self._reply, ""
+            self._reply_live.stop()
+            self._reply_live = None
+            self._print_reply(rest)
+            self._reply_started = False
 
     def on_event(self, event: str, payload: dict[str, Any]) -> None:
         if event != "assistant_delta":
@@ -418,11 +561,30 @@ class Renderer:
         text = payload.get("text", "")
         if not text:
             return
-        self._stop_status()
-        self._streaming = True
-        # Raw, not markup: streamed fragments are arbitrary model text and a
-        # stray '[' would otherwise be parsed as a rich style tag.
-        self.console.print(text, end="", markup=False, highlight=False)
+        if not self._streaming:
+            self._stop_status()
+            self._streaming = True
+            if self.console.is_terminal and not self.console.is_dumb_terminal:
+                self._reply_live = Live(
+                    get_renderable=self._reply_view,
+                    console=self.console,
+                    transient=True,
+                    auto_refresh=False,
+                )
+                self._reply_live.start()
+                threading.Thread(
+                    target=self._redraw, args=(self._reply_live,), daemon=True
+                ).start()
+        if self._reply_live is None:
+            # Going to a file or another program: as it comes, with nothing redrawn.
+            # Raw, not markup: a stray '[' would be parsed as a rich style tag.
+            self.console.print(text, end="", markup=False, highlight=False)
+            return
+        with self._drawing:
+            self._reply += text
+            if "\n" in text and (done := finished_blocks(self._reply)):
+                finished, self._reply = self._reply[:done], self._reply[done:]
+                self._print_reply(finished)
 
     def _on_step_start(self, payload: dict[str, Any]) -> None:
         if self.show_steps:
@@ -440,7 +602,7 @@ class Renderer:
         self._stop_status()
         text = payload["text"].strip()
         if text:
-            self.console.print(Markdown(text))
+            self.console.print(markdown(text))
 
     def _on_recovered_tool_calls(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -467,7 +629,10 @@ class Renderer:
             self.console.print(
                 Text(f"  {sign or ' '} {printable(line)}", style=styles.get(sign, MUTED))
             )
-        self._start_status(escape(_running_label(payload["name"], detail)))
+        self._start_status(
+            escape(_running_label(payload["name"], detail)),
+            shows_output=payload["name"] in ("run_shell", "spawn_subagent"),
+        )
 
     def _on_tool_result(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -488,7 +653,9 @@ class Renderer:
         self.console.print(
             f"[{MUTED}]checking it really is done: {escape(payload['command'])}[/{MUTED}]"
         )
-        self._start_status(f"running {escape(payload['command'].split()[0])}")
+        self._start_status(
+            f"running {escape(payload['command'].split()[0])}", shows_output=True
+        )
 
     def _on_verified(self, payload: dict[str, Any]) -> None:
         self._stop_status()
@@ -515,7 +682,7 @@ class Renderer:
         row = Table.grid(padding=(0, 1))
         row.add_column()
         row.add_column(ratio=1)
-        row.add_row(Text(glyph("tick"), style=OK), Markdown(printable(summary), style=NOTE))
+        row.add_row(Text(glyph("tick"), style=OK), markdown(summary, NOTE))
         self.console.print()
         self.console.print(row)
 
@@ -727,7 +894,10 @@ def status_bar(
 
 
 def _strip_ansi(text: str) -> str:
-    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+    """Colours, cursor moves and window titles."""
+    return re.sub(
+        r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])", "", text
+    )
 
 
 # How each mode is named on screen, and what it promises. "never" is --yes.

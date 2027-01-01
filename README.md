@@ -269,6 +269,10 @@ passed to it. Interactive mode also feeds the previous turn's `messages` back in
 as `history`. Rendering lives in `agent/ui.py` so the loop stays UI-free and the
 benchmark can run it with no console attached.
 
+While a command runs, the last few lines it printed are shown under the spinner. Replies
+are formatted (headings, lists, tables, code) as they are written; sent to a file, they
+stay as the model wrote them.
+
 Replies stream token by token in both human-facing modes. `agent_loop(stream=…)`
 defaults to **off**, and the benchmark leaves it off deliberately: streaming
 means reassembling tool calls from fragments, which is strictly more machinery

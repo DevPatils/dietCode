@@ -123,7 +123,7 @@ class SnapshotStore:
         snapshotting layer would checkpoint the restore itself, so undo_all
         would put a change back for every change it took off and never finish.
         """
-        executor = _unwrap(executor)
+        executor = unwrap(executor)
         if not change.existed:
             # Undoing a create. Removed through the executor so it works in a
             # container as well as on the host.
@@ -166,7 +166,7 @@ class SnapshotStore:
         return lines
 
 
-def _unwrap(executor: Any) -> Any:
+def unwrap(executor: Any) -> Any:
     """Peel down to the real executor, so an undo is not itself snapshotted.
 
     The permission gate has to come off too. It sits *outside* the snapshotting
